@@ -1,0 +1,12 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      APP_PASSWORD: "${APP_PASSWORD:-}"
+      ACCOUNT_MANAGER_DATABASE_URL: "sqlite:///./account_manager.db"
+    volumes:
+      - ./data:/app/data
+      - ./account_manager.db:/app/account_manager.db
+    restart: unless-stopped

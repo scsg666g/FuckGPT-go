@@ -1,0 +1,33 @@
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime state and databases
+account_manager.db
+account_manager.db-*
+data/
+
+# Go build outputs and test artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Logs and temporary files
+*.log
+.tmp_*
+tmp/
+temp/
+
+# Browser and tool caches
+__pycache__/
+.cache/
+
+# IDE and OS metadata
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
