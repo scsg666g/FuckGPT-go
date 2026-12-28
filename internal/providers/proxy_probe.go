@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,41 +167,67 @@ func ProbeProxy(proxyURL string, policy *WorkerProxyPolicy) (*ProxyProbeResult, 
 	if effective == "" {
 		effective = proxyURL
 	}
+	preflightURLs := policy.PreflightURLs
+	if len(preflightURLs) == 0 {
+		preflightURLs = DefaultProxyProbeURLs
+	}
+	type probeOutcome struct {
+		result  *ProxyProbeResult
+		failure string
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	outcomes := make(chan probeOutcome, len(preflightURLs))
+	for _, endpoint := range preflightURLs {
+		endpoint := endpoint
+		go func() {
+			started := time.Now()
+			parsed, err := url.Parse(effective)
+			if err != nil {
+				outcomes <- probeOutcome{failure: fmt.Sprintf("%s: %v", hostOf(endpoint), err)}
+				return
+			}
+			transport := &http.Transport{Proxy: http.ProxyURL(parsed), DisableKeepAlives: true}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport, Timeout: time.Duration(policy.PreflightTimeout * float64(time.Second))}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if err != nil {
+				outcomes <- probeOutcome{failure: fmt.Sprintf("%s: %v", hostOf(endpoint), err)}
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				safeMessage := sanitizeProxyError(err.Error(), proxyURL, effective)
+				outcomes <- probeOutcome{failure: fmt.Sprintf("%s: %s", hostOf(endpoint), safeMessage)}
+				return
+			}
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				outcomes <- probeOutcome{failure: fmt.Sprintf("%s: HTTP %d", hostOf(endpoint), resp.StatusCode)}
+				return
+			}
+			latency := int(time.Since(started).Milliseconds())
+			exitIP, err := extractExitIP(string(bodyBytes))
+			if err != nil {
+				outcomes <- probeOutcome{failure: fmt.Sprintf("%s: %v", hostOf(endpoint), err)}
+				return
+			}
+			if policy.PreflightMaxLatencyMs > 0 && latency > policy.PreflightMaxLatencyMs {
+				outcomes <- probeOutcome{failure: fmt.Sprintf("%s: 延迟 %dms 超过上限 %dms", hostOf(endpoint), latency, policy.PreflightMaxLatencyMs)}
+				return
+			}
+			outcomes <- probeOutcome{result: &ProxyProbeResult{ExitIP: exitIP, LatencyMs: latency, Endpoint: endpoint, Country: extractCountry(string(bodyBytes))}}
+		}()
+	}
 	var failures []string
-	for _, endpoint := range policy.PreflightURLs {
-		started := time.Now()
-		parsed, err := url.Parse(effective)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", endpoint, err))
-			continue
+	for range preflightURLs {
+		outcome := <-outcomes
+		if outcome.result != nil {
+			cancel()
+			return outcome.result, nil
 		}
-		transport := &http.Transport{Proxy: http.ProxyURL(parsed), DisableKeepAlives: true}
-		client := &http.Client{Transport: transport, Timeout: time.Duration(policy.PreflightTimeout * float64(time.Second))}
-		resp, err := client.Get(endpoint)
-		if err != nil {
-			safeMessage := sanitizeProxyError(err.Error(), proxyURL, effective)
-			failures = append(failures, fmt.Sprintf("%s: %s", hostOf(endpoint), safeMessage))
-			transport.CloseIdleConnections()
-			continue
-		}
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		transport.CloseIdleConnections()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			failures = append(failures, fmt.Sprintf("%s: HTTP %d", hostOf(endpoint), resp.StatusCode))
-			continue
-		}
-		latency := int(time.Since(started).Milliseconds())
-		exitIP, err := extractExitIP(string(bodyBytes))
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", hostOf(endpoint), err))
-			continue
-		}
-		if policy.PreflightMaxLatencyMs > 0 && latency > policy.PreflightMaxLatencyMs {
-			failures = append(failures, fmt.Sprintf("%s: 延迟 %dms 超过上限 %dms", hostOf(endpoint), latency, policy.PreflightMaxLatencyMs))
-			continue
-		}
-		return &ProxyProbeResult{ExitIP: exitIP, LatencyMs: latency, Endpoint: endpoint, Country: extractCountry(string(bodyBytes))}, nil
+		failures = append(failures, outcome.failure)
 	}
 	if len(failures) == 0 {
 		return nil, errors.New("代理预检失败")

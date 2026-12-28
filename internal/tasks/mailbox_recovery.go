@@ -115,9 +115,102 @@ func mailboxResourceJSON(resource map[string]any) map[string]any {
 }
 
 func resourceIsRecoverable(item map[string]any) bool {
-	return core.Str(item["review_category"]) == "consumed_login" ||
-		core.Str(item["recover_action"]) == "login" ||
-		pythonTruthy(item["recoverable"])
+	// Only failures that actually created a login account are eligible for the
+	// password-reset/login recovery schemes. Retryable registration failures
+	// (e.g. registration_disallowed) have no account to log into and are
+	// requeued to the mailbox pool instead.
+	action := strings.ToLower(strings.TrimSpace(core.Str(item["recover_action"])))
+	return core.Str(item["review_category"]) == "consumed_login" || action == "login"
+}
+
+// ReclaimOrphanedAllocations releases mailbox resources whose active
+// allocation points at a task that no longer exists or already ended in a
+// failed/cancelled state. Such stuck allocations otherwise permanently hide
+// fresh mailbox addresses from the pool.
+func ReclaimOrphanedAllocations() []string {
+	rows, err := core.QueryAll(`SELECT a.id AS allocation_id, a.resource_id, a.task_id, r.resource_identifier
+		FROM mailbox_allocations a JOIN mailbox_resources r ON r.id = a.resource_id
+		WHERE a.status=? AND r.status=?`, mailboxes.AllocationActive, mailboxes.ResourceAllocated)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	reclaimed := []string{}
+	for _, row := range rows {
+		taskID := strings.TrimSpace(core.Str(row["task_id"]))
+		orphan := false
+		if taskID == "" {
+			orphan = true
+		} else {
+			task, terr := core.QueryOne(`SELECT status FROM tasks WHERE id=?`, taskID)
+			if terr != nil || task == nil {
+				orphan = true
+			} else if status := core.Str(task["status"]); TerminalTaskStatuses[status] && status != StatusSucceeded {
+				orphan = true
+			}
+		}
+		if !orphan {
+			continue
+		}
+		rid := core.ToInt(row["resource_id"], 0)
+		if rid <= 0 {
+			continue
+		}
+		if err := mailboxes.ReleaseResource(rid, "清理孤儿邮箱占用"); err == nil {
+			email := strings.ToLower(strings.TrimSpace(core.Str(row["resource_identifier"])))
+			if email != "" {
+				reclaimed = append(reclaimed, email)
+			}
+		}
+	}
+	return reclaimed
+}
+
+// NormalizeRetryablePendingReviews requeues pending_review resources that are
+// not login-recoverable (recover_action=retry/manual, e.g. registration_disallowed).
+// Such addresses never had a ChatGPT account created, so previously the
+// recovery worker wrongly tried password reset/login on them and then marked
+// them exhausted. They are returned to available with a cooldown instead.
+func NormalizeRetryablePendingReviews() []string {
+	rows, err := core.QueryAll(`SELECT id, resource_identifier, metadata_json FROM mailbox_resources WHERE status=?`, mailboxes.ResourcePendingReview)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	normalized := []string{}
+	clearKeys := []string{
+		"review_category", "failure_code", "failure_stage", "mailbox_consumed",
+		"recoverable", "recover_action", "review_reason", "reviewed_at", "archived_reason",
+		"recovery_attempts", "recovery_next_at", "recovery_last_error", "recovery_last_at", "recovery_exhausted",
+	}
+	for _, row := range rows {
+		id := core.ToInt(row["id"], 0)
+		metadata := core.ParseJSONObject(core.Str(row["metadata_json"]))
+		item := map[string]any{
+			"review_category": core.Str(metadata["review_category"]),
+			"recover_action":  core.Str(metadata["recover_action"]),
+		}
+		if id <= 0 || resourceIsRecoverable(item) {
+			continue
+		}
+		reasonLower := strings.ToLower(core.Str(metadata["last_failure_reason"]))
+		cooldown := mailboxes.RegistrationDisallowedCooldownSeconds
+		if !strings.Contains(reasonLower, "registration_disallowed") {
+			cooldown = 120
+		}
+		for _, key := range clearKeys {
+			delete(metadata, key)
+		}
+		metadata["cooldown_until"] = now.Add(time.Duration(cooldown) * time.Second).Format(time.RFC3339)
+		metadata["requeued_from_pending_review_at"] = now.Format(time.RFC3339)
+		if _, err := core.DB().Exec(`UPDATE mailbox_resources SET status=?, metadata_json=?, updated_at=? WHERE id=?`,
+			mailboxes.ResourceAvailable, core.DumpJSON(metadata), core.NowDB(), id); err == nil {
+			email := strings.ToLower(strings.TrimSpace(core.Str(row["resource_identifier"])))
+			if email != "" {
+				normalized = append(normalized, email)
+			}
+		}
+	}
+	return normalized
 }
 
 func loadMailboxResource(resourceID int) map[string]any {

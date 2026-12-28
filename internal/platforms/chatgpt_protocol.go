@@ -743,14 +743,10 @@ func (w *chatGPTProtocolRegister) sessionResult(email, password string) (map[str
 	var lastResp *httpResponse
 	payload := map[string]any{}
 	accessToken := ""
-	if w.browserPage != nil && !w.browserSentinelDisabled {
-		if browserPayload := w.browserSessionPayload(); browserPayload != nil {
-			payload = browserPayload
-			accessToken = strings.TrimSpace(strVal(payload["accessToken"]))
-		} else {
-			w.log("浏览器上下文获取 session 失败，回退协议请求")
-		}
-	}
+	// Try the direct protocol session request first. The browser tab's
+	// /api/auth/session fetch was taking ~6s and failing consistently before
+	// the protocol fallback succeeded in <1s. Keep the browser path only as a
+	// fallback if all protocol attempts fail.
 	for attempt := 0; accessToken == "" && attempt < 3; attempt++ {
 		resp, err := w.session.get(chatGPTApp+"/api/auth/session", map[string]string{"user-agent": w.userAgent}, true)
 		if err != nil {
@@ -768,6 +764,15 @@ func (w *chatGPTProtocolRegister) sessionResult(email, password string) (map[str
 		}
 		if attempt < 2 {
 			time.Sleep(time.Second)
+		}
+	}
+	if accessToken == "" && w.browserPage != nil && !w.browserSentinelDisabled {
+		w.log("协议请求获取 session 失败，尝试浏览器上下文兜底")
+		if browserPayload := w.browserSessionPayload(); browserPayload != nil {
+			payload = browserPayload
+			accessToken = strings.TrimSpace(strVal(payload["accessToken"]))
+		} else {
+			w.log("浏览器上下文获取 session 失败")
 		}
 	}
 	if accessToken == "" {

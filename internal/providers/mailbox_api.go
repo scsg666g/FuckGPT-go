@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"fuckgpt-go/internal/core"
@@ -398,6 +399,9 @@ type ApiMailboxPool struct {
 	Proxy            string
 	PreferredEmail   string
 	client           *http.Client
+
+	reserveMu      sync.Mutex
+	reservedGroups map[string]string
 }
 
 // NewApiMailboxPool mirrors ApiMailboxPool.__init__.
@@ -415,6 +419,7 @@ func NewApiMailboxPool(poolText, poolFile, stateFile string, allowReuse bool, po
 		OTPSettleSeconds: otpSettleSeconds,
 		Proxy:            proxy,
 		PreferredEmail:   strings.ToLower(strings.TrimSpace(preferredEmail)),
+		reservedGroups:   map[string]string{},
 	}
 	if p.PollInterval < 0 {
 		p.PollInterval = 0
@@ -669,13 +674,26 @@ func (p *ApiMailboxPool) availableEntry() (ApiMailboxEntry, error) {
 		}
 		return *found, nil
 	}
+	p.reserveMu.Lock()
+	defer p.reserveMu.Unlock()
+	if p.reservedGroups == nil {
+		p.reservedGroups = map[string]string{}
+	}
 	for _, entry := range entries {
 		if unavailable[entry.Key()] {
 			continue
 		}
-		if len(allocatedGroups) > 0 && allocatedGroups[aliasGroupKeyProvider(entry.Key())] {
+		group := aliasGroupKeyProvider(entry.Key())
+		if len(allocatedGroups) > 0 && allocatedGroups[group] {
 			continue
 		}
+		// Reserve the whole iCloud base/alias group in memory for this task so
+		// concurrent workers of the same batch don't pick sibling aliases
+		// before the DB allocation becomes visible to each other.
+		if _, taken := p.reservedGroups[group]; taken {
+			continue
+		}
+		p.reservedGroups[group] = entry.Key()
 		return entry, nil
 	}
 	return ApiMailboxEntry{}, fmt.Errorf("API 邮箱池已用尽（池条目 %d，当前可分配 0）", len(entries))

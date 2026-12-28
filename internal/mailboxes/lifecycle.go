@@ -64,7 +64,18 @@ const (
 	reviewCategoryConsumed  = "consumed_login"
 	reviewCategoryDead      = "dead"
 	reviewCategoryManual    = "manual"
+
+	// RegistrationDisallowedCooldownSeconds is the minimum mailbox cooldown
+	// after OpenAI rejects account creation (registration_disallowed). The
+	// address never got a ChatGPT account, so it must NOT be sent to login
+	// recovery; it waits in the pool for a later registration attempt.
+	RegistrationDisallowedCooldownSeconds = 600
 )
+
+func reviewIsLoginRecoverable(review map[string]any) bool {
+	return textValue(review["review_category"]) == reviewCategoryConsumed ||
+		textValue(review["recover_action"]) == "login"
+}
 
 func init() {
 	RegisterHooks(
@@ -194,6 +205,8 @@ func ClassifyFailure(reason any) map[string]any {
 	lowered := strings.ToLower(text)
 	stage := ""
 	switch {
+	case strings.Contains(lowered, "registration_disallowed"):
+		stage = "create_account"
 	case containsAnyLower(lowered, "authorize", "cloudflare", "csrf", "auth_page") || strings.Contains(text, "授权"):
 		stage = "authorize"
 	case strings.Contains(lowered, "设置 chatgpt 密码") || strings.Contains(lowered, "password") || strings.Contains(lowered, "register"):
@@ -812,14 +825,38 @@ func releaseImpl(allocationID string, opts ReleaseOptions) (bool, error) {
 				for k, v := range review {
 					metadata[k] = v
 				}
-				if textValue(review["review_category"]) == reviewCategoryDead {
+				category := textValue(review["review_category"])
+				if category == reviewCategoryDead {
 					if _, err := tx.Exec(`UPDATE mailbox_resources SET status=?, updated_at=? WHERE id=?`, resourceArchived, nowText, resourceID); err != nil {
 						return false, err
 					}
 					metadata["archived_reason"] = reason
-				} else {
+				} else if reviewIsLoginRecoverable(review) {
 					if _, err := tx.Exec(`UPDATE mailbox_resources SET status=?, updated_at=? WHERE id=?`, resourcePendingReview, nowText, resourceID); err != nil {
 						return false, err
+					}
+				} else {
+					// Retryable / manual failures (registration_disallowed,
+					// CSRF/auth_page failures, etc.) did not create a login
+					// account. Sending them to pending_review made the recovery
+					// worker try password reset/login on non-existent accounts.
+					// Release the mailbox back to available with a cooldown so a
+					// later registration attempt can use it.
+					if _, err := tx.Exec(`UPDATE mailbox_resources SET status=?, updated_at=? WHERE id=?`, resourceAvailable, nowText, resourceID); err != nil {
+						return false, err
+					}
+					for _, k := range reviewMetadataKeys {
+						delete(metadata, k)
+					}
+					cool := cooldownSeconds
+					if cool < 0 {
+						cool = 0
+					}
+					if strings.Contains(strings.ToLower(reason), "registration_disallowed") && cool < RegistrationDisallowedCooldownSeconds {
+						cool = RegistrationDisallowedCooldownSeconds
+					}
+					if cool > 0 {
+						metadata["cooldown_until"] = nowISOZ(now.Add(time.Duration(cool) * time.Second))
 					}
 				}
 			} else {
@@ -829,8 +866,12 @@ func releaseImpl(allocationID string, opts ReleaseOptions) (bool, error) {
 				for _, k := range reviewMetadataKeys {
 					delete(metadata, k)
 				}
-				if cooldownSeconds > 0 {
-					metadata["cooldown_until"] = nowISOZ(now.Add(time.Duration(cooldownSeconds) * time.Second))
+				cool := cooldownSeconds
+				if strings.Contains(strings.ToLower(reason), "registration_disallowed") && cool < RegistrationDisallowedCooldownSeconds {
+					cool = RegistrationDisallowedCooldownSeconds
+				}
+				if cool > 0 {
+					metadata["cooldown_until"] = nowISOZ(now.Add(time.Duration(cool) * time.Second))
 				}
 			}
 		} else {

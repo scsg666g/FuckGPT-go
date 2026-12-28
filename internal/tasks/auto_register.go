@@ -18,6 +18,13 @@ import (
 	"fuckgpt-go/internal/providers"
 )
 
+const (
+	autoRegisterRiskBaseCooldownSeconds = 600
+	autoRegisterRiskMaxCooldownSeconds  = 3600
+	autoRegisterRiskMaxBackoffLevel     = 3
+	autoRegisterRiskFailureThreshold    = 3
+)
+
 func autoRegisterStatePath() string {
 	return filepath.Join(core.ProjectRoot(), "data", "auto_register_state.json")
 }
@@ -123,6 +130,14 @@ type AutoRegisterService struct {
 
 	idleSignature string
 	lastIdleLogAt float64
+
+	// Circuit breaker for OpenAI create-account risk controls
+	// (registration_disallowed). Prevents the auto queue from burning the whole
+	// mailbox pool during a risk block.
+	consecutiveRiskFailures int
+	riskPausedUntil         float64
+	riskBackoffLevel        int
+	lastRiskLogAt           float64
 }
 
 func newAutoRegisterService() *AutoRegisterService {
@@ -180,6 +195,8 @@ func (s *AutoRegisterService) loadStates() {
 	s.statesLoaded = true
 	s.mu.Unlock()
 
+	orphanEmails := ReclaimOrphanedAllocations()
+	normalizedEmails := NormalizeRetryablePendingReviews()
 	raw, err := os.ReadFile(autoRegisterStatePath())
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -219,10 +236,37 @@ func (s *AutoRegisterService) loadStates() {
 			}
 		}
 	}
+	conflictEmails := []string{}
+	for email, state := range loadedStates {
+		if core.Str(state["status"]) != "exhausted" {
+			continue
+		}
+		lastErr := strings.ToLower(core.Str(state["last_error"]))
+		if strings.Contains(lastErr, "收件箱正在被其他任务占用") || strings.Contains(lastErr, "已被另一个注册尝试领取") ||
+			strings.Contains(lastErr, "指定邮箱当前不可用") {
+			delete(loadedStates, email)
+			conflictEmails = append(conflictEmails, email)
+		}
+	}
+	for _, email := range append(append([]string{}, normalizedEmails...), orphanEmails...) {
+		delete(loadedStates, email)
+	}
 	s.mu.Lock()
 	s.states = loadedStates
 	s.stats = loadedStats
 	s.mu.Unlock()
+	if len(orphanEmails) > 0 {
+		s.log(fmt.Sprintf("已清理 %d 个任务已结束/不存在的孤儿邮箱占用并放回池中", len(orphanEmails)), "warning")
+	}
+	if len(conflictEmails) > 0 {
+		s.log(fmt.Sprintf("已重置 %d 个因同收件箱别名并发冲突而误耗尽的邮箱状态", len(conflictEmails)), "warning")
+	}
+	if len(normalizedEmails) > 0 {
+		s.log(fmt.Sprintf("已将 %d 个非登录恢复类待复核邮箱（registration_disallowed 等）重新放回邮箱池并设置冷却，等待后续重新注册", len(normalizedEmails)), "warning")
+	}
+	if len(normalizedEmails)+len(orphanEmails)+len(conflictEmails) > 0 {
+		s.saveStates()
+	}
 }
 
 func (s *AutoRegisterService) saveStates() {
@@ -405,6 +449,30 @@ func (s *AutoRegisterService) run(stopCh chan struct{}, done chan struct{}) {
 			continue
 		}
 		s.reapActive(cfg)
+		s.mu.Lock()
+		riskPausedUntil := s.riskPausedUntil
+		s.mu.Unlock()
+		if now := nowEpoch(); now < riskPausedUntil {
+			s.setStatus("waiting")
+			poll := anyRegisterInt(cfg["auto_register_poll_seconds"], 15)
+			if poll < 2 {
+				poll = 2
+			}
+			s.mu.Lock()
+			shouldLog := now-s.lastRiskLogAt >= 60
+			if shouldLog {
+				s.lastRiskLogAt = now
+			}
+			s.mu.Unlock()
+			if shouldLog {
+				s.log(fmt.Sprintf("检测到 OpenAI 注册风控（registration_disallowed），自动注册暂停派发中，剩余 %d 秒", int(riskPausedUntil-now)), "warning")
+			}
+			s.maybeAutoRecovery(cfg)
+			if waitStop(stopCh, float64(poll)) {
+				break
+			}
+			continue
+		}
 		provider := s.resolveProvider(cfg)
 		poolInfo := s.apiMailboxSnapshot(provider)
 		if !pythonTruthy(poolInfo["supported"]) {
@@ -444,11 +512,7 @@ func (s *AutoRegisterService) run(stopCh chan struct{}, done chan struct{}) {
 			s.idleSignature = ""
 			s.lastIdleLogAt = 0
 			s.mu.Unlock()
-			limit := slots
-			if len(candidates) < limit {
-				limit = len(candidates)
-			}
-			for _, email := range candidates[:limit] {
+			for _, email := range selectUniqueInboxCandidates(candidates, activeEmails, slots) {
 				if stopRequested(stopCh) {
 					break
 				}
@@ -1287,6 +1351,33 @@ func (s *AutoRegisterService) apiMailboxSnapshot(provider string) map[string]any
 	}
 }
 
+// selectUniqueInboxCandidates limits one dispatch batch to a single address per
+// iCloud inbox (base + plus aliases). Without this, several workers launched in
+// the same loop iteration race before DB allocations become visible and fight
+// over the same verification-code inbox.
+func selectUniqueInboxCandidates(candidates []string, activeEmails map[string]bool, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	usedGroups := map[string]bool{}
+	for activeEmail := range activeEmails {
+		usedGroups[aliasGroupKey(activeEmail)] = true
+	}
+	selected := make([]string, 0, limit)
+	for _, email := range candidates {
+		if len(selected) >= limit {
+			break
+		}
+		group := aliasGroupKey(email)
+		if usedGroups[group] {
+			continue
+		}
+		usedGroups[group] = true
+		selected = append(selected, email)
+	}
+	return selected
+}
+
 func (s *AutoRegisterService) selectQueue(availableEmails []string, cfg map[string]any, activeEmails map[string]bool) ([]string, []string, []string) {
 	now := nowEpoch()
 	maxRetries := anyRegisterInt(cfg["auto_register_failure_max_retries"], 3)
@@ -1300,9 +1391,13 @@ func (s *AutoRegisterService) selectQueue(availableEmails []string, cfg map[stri
 		email string
 	}
 	retryable := []retryEntry{}
+	activeGroups := map[string]bool{}
+	for activeEmail := range activeEmails {
+		activeGroups[aliasGroupKey(activeEmail)] = true
+	}
 	for _, email := range availableEmails {
 		key := strings.ToLower(strings.TrimSpace(email))
-		if key == "" || activeEmails[key] {
+		if key == "" || activeEmails[key] || activeGroups[aliasGroupKey(email)] {
 			continue
 		}
 		s.mu.Lock()
@@ -1323,6 +1418,11 @@ func (s *AutoRegisterService) selectQueue(availableEmails []string, cfg map[stri
 			continue
 		}
 		if failures >= maxRetries {
+			// Risk-blocked emails can be retried after the long cooldown even
+			// if their normal retry budget is already used up.
+			if core.Str(state["last_failure_kind"]) == "registration_disallowed" && now >= anyFloat(state["next_retry_at"]) {
+				retryable = append(retryable, retryEntry{at: anyFloat(state["next_retry_at"]), email: email})
+			}
 			continue
 		}
 		nextRetry := anyFloat(state["next_retry_at"])
@@ -1521,6 +1621,9 @@ func (s *AutoRegisterService) reapActive(cfg map[string]any) {
 				"last_task_id": taskID, "updated_at": now,
 			}
 			s.stats["succeeded"]++
+			// A successful registration means the risk block has lifted.
+			s.consecutiveRiskFailures = 0
+			s.riskBackoffLevel = 0
 			s.mu.Unlock()
 			accountText := ""
 			if len(accountIDs) > 0 {
@@ -1529,43 +1632,105 @@ func (s *AutoRegisterService) reapActive(cfg map[string]any) {
 			s.log(fmt.Sprintf("任务 %s 完成：%s 注册成功%s，耗时 %.1f 秒", taskID, email, accountText, duration),
 				"success", map[string]any{"task_id": taskID, "email": email})
 		} else {
+			riskFailure := strings.Contains(strings.ToLower(errorText), "registration_disallowed")
+			var riskLogLevel, riskLogMessage, breakerMessage string
 			s.mu.Lock()
 			state := s.states[key]
 			attempts := anyInt(state["attempts"], 0) + 1
-			failures := anyInt(state["failures"], 0) + 1
-			exhausted := failures >= maxRetries
-			nextRetryAt := 0.0
-			if !exhausted {
-				nextRetryAt = now + float64(cooldown)
-			}
-			status := "retry_wait"
-			if exhausted {
-				status = "exhausted"
-			}
-			s.states[key] = map[string]any{
-				"attempts": attempts, "failures": failures, "status": status,
-				"last_attempt_at": now, "last_error": truncateRunes(errorText, 500),
-				"next_retry_at": nextRetryAt, "last_task_id": taskID, "updated_at": now,
-			}
-			s.stats["failed"]++
-			if exhausted {
-				s.stats["exhausted"]++
-			} else {
-				s.stats["retry_waiting"]++
-			}
-			s.mu.Unlock()
-			if exhausted {
-				s.log(fmt.Sprintf("任务 %s 失败：%s 第 %d/%d 次失败，达到最大重试次数，不再自动尝试（原因: %s）",
-					taskID, email, failures, maxRetries, truncateRunes(errorText, 240)), "error",
-					map[string]any{"task_id": taskID, "email": email})
-			} else {
-				queueText := "仅在无可用新邮箱时使用"
-				if queueMode == "tail" {
-					queueText = "放回队列末尾"
+			if riskFailure {
+				riskFailures := anyInt(state["risk_failures"], 0) + 1
+				maxRiskRetries := maxRetries * 2
+				if maxRiskRetries < 3 {
+					maxRiskRetries = 3
 				}
-				s.log(fmt.Sprintf("任务 %s 失败：%s（第 %d/%d 次），冷却 %d 秒后%s（原因: %s）",
-					taskID, email, failures, maxRetries, cooldown, queueText, truncateRunes(errorText, 240)), "warning",
-					map[string]any{"task_id": taskID, "email": email})
+				exhausted := riskFailures >= maxRiskRetries
+				nextRetryAt := 0.0
+				status := "exhausted"
+				if !exhausted {
+					status = "retry_wait"
+					nextRetryAt = now + float64(autoRegisterRiskBaseCooldownSeconds)
+				}
+				s.states[key] = map[string]any{
+					"attempts": attempts, "failures": anyInt(state["failures"], 0),
+					"risk_failures": riskFailures, "status": status,
+					"last_attempt_at": now, "last_error": truncateRunes(errorText, 500),
+					"next_retry_at": nextRetryAt, "last_task_id": taskID,
+					"last_failure_kind": "registration_disallowed", "updated_at": now,
+				}
+				s.stats["failed"]++
+				if exhausted {
+					s.stats["exhausted"]++
+					riskLogLevel = "error"
+					riskLogMessage = fmt.Sprintf("任务 %s 失败：%s 连续风控失败 %d/%d 次，已暂停该邮箱自动重试（原因: %s）",
+						taskID, email, riskFailures, maxRiskRetries, truncateRunes(errorText, 220))
+				} else {
+					s.stats["retry_waiting"]++
+					riskLogLevel = "warning"
+					riskLogMessage = fmt.Sprintf("任务 %s 失败：%s 被 OpenAI 风控拒绝（registration_disallowed，%d/%d），冷却 %d 秒后再试（原因: %s）",
+						taskID, email, riskFailures, maxRiskRetries, autoRegisterRiskBaseCooldownSeconds, truncateRunes(errorText, 200))
+				}
+				s.consecutiveRiskFailures++
+				if s.consecutiveRiskFailures >= autoRegisterRiskFailureThreshold {
+					level := s.riskBackoffLevel
+					if level < 0 {
+						level = 0
+					}
+					if level > autoRegisterRiskMaxBackoffLevel {
+						level = autoRegisterRiskMaxBackoffLevel
+					}
+					pauseSeconds := autoRegisterRiskBaseCooldownSeconds << level
+					if pauseSeconds > autoRegisterRiskMaxCooldownSeconds {
+						pauseSeconds = autoRegisterRiskMaxCooldownSeconds
+					}
+					s.riskPausedUntil = now + float64(pauseSeconds)
+					if s.riskBackoffLevel < autoRegisterRiskMaxBackoffLevel {
+						s.riskBackoffLevel++
+					}
+					s.consecutiveRiskFailures = 0
+					breakerMessage = fmt.Sprintf("连续检测到 %d 次 OpenAI registration_disallowed 风控拒绝，自动注册暂停派发 %d 秒（%d 分钟），避免继续消耗邮箱池",
+						autoRegisterRiskFailureThreshold, pauseSeconds, pauseSeconds/60)
+				}
+				s.mu.Unlock()
+				if breakerMessage != "" {
+					s.log(breakerMessage, "error")
+				}
+				s.log(riskLogMessage, riskLogLevel, map[string]any{"task_id": taskID, "email": email})
+			} else {
+				failures := anyInt(state["failures"], 0) + 1
+				exhausted := failures >= maxRetries
+				nextRetryAt := 0.0
+				if !exhausted {
+					nextRetryAt = now + float64(cooldown)
+				}
+				status := "retry_wait"
+				if exhausted {
+					status = "exhausted"
+				}
+				s.states[key] = map[string]any{
+					"attempts": attempts, "failures": failures, "status": status,
+					"last_attempt_at": now, "last_error": truncateRunes(errorText, 500),
+					"next_retry_at": nextRetryAt, "last_task_id": taskID, "updated_at": now,
+				}
+				s.stats["failed"]++
+				if exhausted {
+					s.stats["exhausted"]++
+				} else {
+					s.stats["retry_waiting"]++
+				}
+				s.mu.Unlock()
+				if exhausted {
+					s.log(fmt.Sprintf("任务 %s 失败：%s 第 %d/%d 次失败，达到最大重试次数，不再自动尝试（原因: %s）",
+						taskID, email, failures, maxRetries, truncateRunes(errorText, 240)), "error",
+						map[string]any{"task_id": taskID, "email": email})
+				} else {
+					queueText := "仅在无可用新邮箱时使用"
+					if queueMode == "tail" {
+						queueText = "放回队列末尾"
+					}
+					s.log(fmt.Sprintf("任务 %s 失败：%s（第 %d/%d 次），冷却 %d 秒后%s（原因: %s）",
+						taskID, email, failures, maxRetries, cooldown, queueText, truncateRunes(errorText, 240)), "warning",
+						map[string]any{"task_id": taskID, "email": email})
+				}
 			}
 		}
 		s.saveStates()
