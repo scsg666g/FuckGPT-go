@@ -19,7 +19,8 @@ func init() {
 	RuntimeWakeUp = defaultTaskRuntime.WakeUp
 	bg.Register(func() error { return defaultTaskRuntime.Start() }, func() { defaultTaskRuntime.Stop() })
 	bg.Register(func() error {
-		if pythonTruthy(GetAutoRegisterConfig()["auto_register_enabled"]) {
+		cfg := GetAutoRegisterConfig()
+		if pythonTruthy(cfg["auto_register_enabled"]) || pythonTruthy(cfg["auto_register_recovery_enabled"]) {
 			DefaultAutoRegister.Start()
 		}
 		return nil

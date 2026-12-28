@@ -168,7 +168,16 @@ func performChatGPTRelogin(opts reloginRunOptions) (map[string]any, error) {
 		mode = "auto"
 	}
 	var protocolFailure *chatGPTReloginError
-	if (mode == "auto" || mode == "protocol") && strings.TrimSpace(opts.Password) != "" {
+	canProtocolLogin := strings.TrimSpace(opts.Password) != "" || opts.OTPCallback != nil
+	if mode == "protocol" && !canProtocolLogin {
+		return nil, &chatGPTReloginError{Failure: reloginFailure{Code: "credentials_missing", Reason: "协议登录缺少密码和可收码邮箱"}}
+	}
+	// Passwordless accounts (created via email OTP signup) can still use the
+	// protocol login: loginExisting switches to passwordless/send-otp and
+	// consumes the email OTP callback. Previously they fell through to the
+	// slow browser login state machine, which timed out during post-register
+	// 2FA enablement.
+	if (mode == "auto" || mode == "protocol") && canProtocolLogin {
 		result, err := ChatGPTLoginExisting(ProtocolLoginOptions{
 			Email:         strings.TrimSpace(opts.Email),
 			Password:      opts.Password,

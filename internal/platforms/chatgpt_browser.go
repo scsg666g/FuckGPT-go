@@ -550,7 +550,7 @@ func chatGPTBrowserLoginExisting(opts reloginRunOptions) (map[string]any, error)
 			res := page.fetch(chatGPTApp+"/api/auth/session", "GET", map[string]string{"accept": "application/json"}, "", "follow", 30000)
 			data := mapVal(res.Data)
 			if strings.TrimSpace(strVal(data["accessToken"])) == "" {
-				return fmt.Errorf("Codex OAuth 浏览器登录超时: 登录流程未进入 ChatGPT（当前 %s）", truncateText(page.location(), 120))
+				return fmt.Errorf("浏览器登录超时: 登录流程未进入 ChatGPT（当前 %s）", truncateText(page.location(), 120))
 			}
 			loginRes, rerr := chatGPTBuildBrowserLoginResult(page, email, opts.Password, data, passwordSubmitted, otpSubmitted, totpSubmitted)
 			if rerr != nil {

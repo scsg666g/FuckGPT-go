@@ -48,6 +48,12 @@ func registrationFailureHint(reason string) string {
 		}
 		return "提示：OpenAI 授权页未返回 auth_page 会话（临时问题），本次未提交密码/验证码，邮箱未被消耗，可直接重试或更换代理出口。"
 	}
+	if strings.Contains(lowered, "mfa_challenge") {
+		return "提示：该邮箱已存在 ChatGPT 账号并开启了 2FA/MFA，无法用于新账号注册，已归档并跳过，请更换邮箱。"
+	}
+	if strings.Contains(lowered, "add_phone") || strings.Contains(lowered, "add-phone") {
+		return "提示：该邮箱进入手机号验证步骤，无法用于新账号注册，已归档并跳过，请更换邮箱。"
+	}
 	if strings.Contains(lowered, "invalid_auth_step") {
 		return "提示：该邮箱此前已提交过密码/验证码，无法再次发起新注册；已直接标记待复核，请更换邮箱。"
 	}
@@ -122,6 +128,10 @@ func looksExistingAccountFailure(text string) bool {
 	if strings.Contains(text, "账号已开启 2FA/MFA") && strings.Contains(text, "TOTP") {
 		return true
 	}
+	if strings.Contains(lowered, "mfa_challenge") || strings.Contains(lowered, "add_phone") ||
+		strings.Contains(lowered, "add-phone") {
+		return true
+	}
 	return false
 }
 
@@ -173,6 +183,39 @@ func nextMailboxRetryDelay(providerName string) *float64 {
 		}
 	}
 	return &minimum
+}
+
+// apiMailboxPoolAvailability returns total/selectable counts for the API
+// mailbox pool file + mailbox_resources state without modifying anything.
+func apiMailboxPoolAvailability(provider string) (total int, available int, errText string) {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		provider = "api_mailbox"
+	}
+	if provider != "api_mailbox" {
+		return 0, 0, ""
+	}
+	info := DefaultAutoRegister.apiMailboxSnapshot(provider)
+	return anyInt(info["total"], 0), anyInt(info["available"], 0), core.Str(info["error"])
+}
+
+func activeMailboxAllocations(provider string) int {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		provider = "api_mailbox"
+	}
+	rows, err := core.QueryAll("SELECT COUNT(*) AS n FROM mailbox_resources WHERE provider_name=? AND status=?", provider, mailboxes.ResourceAllocated)
+	if err != nil || len(rows) == 0 {
+		return 0
+	}
+	return anyInt(rows[0]["n"], 0)
+}
+
+func mailboxPoolExhaustedError(text string) bool {
+	lowered := strings.ToLower(text)
+	return strings.Contains(lowered, "邮箱池已用尽") || strings.Contains(lowered, "邮箱池没有可用") ||
+		strings.Contains(lowered, "没有可用邮箱") || strings.Contains(lowered, "未获取到可用邮箱") ||
+		strings.Contains(lowered, "当前可分配 0")
 }
 
 // optional mailbox prefetch hooks (implemented by providers supporting prefetch).
@@ -295,6 +338,30 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 	if fixedMailboxAddressID != "" && strings.TrimSpace(fixedMailboxAccount.Email) != "" {
 		email = strings.TrimSpace(fixedMailboxAccount.Email)
 	}
+	// Pre-flight mailbox pool check for API mailbox registration: fail fast on
+	// an empty pool (instead of spinning proxies for tens of minutes) and warn
+	// early when the requested batch size exceeds the remaining mailboxes.
+	if identityProvider == "mailbox" && fixedMailboxAddressID == "" && strings.TrimSpace(email) == "" {
+		poolProvider := strings.TrimSpace(core.Str(extra["mail_provider"]))
+		if poolProvider == "" {
+			poolProvider = "api_mailbox"
+		}
+		if poolProvider == "api_mailbox" {
+			totalMails, availableMails, poolErr := apiMailboxPoolAvailability(poolProvider)
+			if poolErr != "" {
+				logger.Log("邮箱池状态检查失败: "+poolErr, Level("warning"))
+			} else if availableMails <= 0 {
+				msg := fmt.Sprintf("API 邮箱池已用尽（池条目 %d，当前可分配 0）；请添加新邮箱或将待复核邮箱恢复可用", totalMails)
+				logger.RecordError(msg)
+				logger.Log("注册失败: "+msg+"；提示：邮箱池没有可用邮箱，请添加新邮箱或将待复核邮箱恢复可用。", Level("error"))
+				logger.Finish(StatusFailed, msg)
+				return
+			} else if availableMails < count {
+				logger.Log(fmt.Sprintf("邮箱池可用 %d 个，目标 %d 个，缺少 %d 个；当前可用邮箱用完后会提前结束并提示补充邮箱",
+					availableMails, count, count-availableMails), Level("warning"))
+			}
+		}
+	}
 
 	autoSingleAttempt := truthyToken(core.Str(extra["_auto_register_single_attempt"]))
 	maxFailedWorkers := retryLimit
@@ -302,6 +369,11 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 		maxFailedWorkers = 1
 	}
 	if autoSingleAttempt {
+		maxFailedWorkers = 1
+	}
+	if strings.TrimSpace(email) != "" || strings.TrimSpace(core.Str(extra["api_mailbox_selected_email"])) != "" {
+		// Fixed/preferred-email task: one failure must not spawn replacement
+		// workers that retry the same now-archived address and burn proxies.
 		maxFailedWorkers = 1
 	}
 	autoReleaseRetryLimit := retryLimit
@@ -348,6 +420,13 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 			}
 		}
 		for _, name := range providerNames {
+			if name == "api_mailbox" {
+				_, availableMails, poolErr := apiMailboxPoolAvailability(name)
+				if poolErr == "" && availableMails > 0 {
+					return true
+				}
+				continue
+			}
 			if nextMailboxRetryDelay(name) != nil {
 				return true
 			}
@@ -482,7 +561,11 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 		if maxMailboxRounds < 50 {
 			maxMailboxRounds = 50
 		}
-		if autoSingleAttempt {
+		fixedEmailSelected := strings.TrimSpace(email) != "" ||
+			strings.TrimSpace(core.Str(extra["api_mailbox_selected_email"])) != ""
+		if autoSingleAttempt || fixedEmailSelected {
+			// A single selected/preferred email must not spin on proxy
+			// preflights after it becomes archived/pending_review.
 			maxMailboxRounds = 1
 		}
 		mailboxRound := 0
@@ -499,6 +582,10 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 		var account *registerAccountData
 		postCodexOAuth := map[string]any{}
 		autoCodexOAuthEnabled := truthyToken(core.Str(extra["auto_codex_oauth_after_register"]))
+		poolWaitReason := ""
+		poolWaitSince := time.Time{}
+		poolWaitRounds := 0
+		mailboxTransientRounds := 0
 
 		for account == nil {
 			mailboxRound++
@@ -511,6 +598,49 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 			}
 			if wl.IsCancelRequested() {
 				return regWorkerResult{cancelled: true}
+			}
+			// Pool exhaustion is checked BEFORE acquiring/preflighting a new
+			// proxy. Previously every retry burned a proxy preflight and then
+			// waited again, generating thousands of preflights while empty.
+			if poolWaitReason != "" {
+				providerForPool := strings.TrimSpace(providerName)
+				if providerForPool == "" {
+					providerForPool = "api_mailbox"
+				}
+				totalMails, availableMails, _ := apiMailboxPoolAvailability(providerForPool)
+				activeAllocs := activeMailboxAllocations(providerForPool)
+				delay := nextMailboxRetryDelay(providerName)
+				if availableMails > 0 {
+					poolWaitReason = ""
+					poolWaitSince = time.Time{}
+					poolWaitRounds = 0
+				} else if delay != nil && (activeAllocs > 0 || *delay > 0.05) && time.Since(poolWaitSince) < 4*time.Minute {
+					if poolWaitSince.IsZero() {
+						poolWaitSince = time.Now()
+					}
+					waitSeconds := *delay
+					if waitSeconds < 1.0 {
+						waitSeconds = 1.0
+					}
+					if waitSeconds > 5.0 {
+						waitSeconds = 5.0
+					}
+					poolWaitRounds++
+					if poolWaitRounds == 1 || poolWaitRounds%5 == 0 {
+						wl.Log(fmt.Sprintf("邮箱池暂无可用邮箱（池条目 %d，可分配 0，占用/冷却中 %d），等待 %.1f 秒后重试（上次失败原因: %s）",
+							totalMails, activeAllocs, waitSeconds, truncateRunes(poolWaitReason, 160)), Level("warning"))
+					}
+					if sleepCancelable(waitSeconds, wl.IsCancelRequested) {
+						return regWorkerResult{cancelled: true}
+					}
+					continue
+				} else {
+					reason := firstNonEmptyStr(poolWaitReason, "API 邮箱池已用尽")
+					if !strings.Contains(reason, "邮箱池") {
+						reason = "API 邮箱池已用尽: " + reason
+					}
+					return workerError(errors.New(reason))
+				}
 			}
 			roundFailure := ""
 			roundExisting := false
@@ -941,9 +1071,41 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 				msg += suffix
 				wl.Log(msg, Level("warning"))
 			}
+			if releasedAllocation != "" && roundExisting {
+				mailboxLabel := firstNonEmptyStr(roundIdentityEmail, releasedAllocation)
+				reasonText := firstNonEmptyStr(roundFailure, "检测到已有账号")
+				hint := registrationFailureHint(reasonText)
+				msg := fmt.Sprintf("邮箱 %s 无法用于新注册，已归档并切换下一个邮箱（原因: %s）", mailboxLabel, reasonText)
+				if hint != "" {
+					msg += "；" + hint
+				}
+				wl.Log(msg, Level("warning"))
+			}
 			if releasedAllocation == "" && !roundExisting {
+				reasonText := firstNonEmptyStr(failureReason, "未知错误")
+				if mailboxPoolExhaustedError(reasonText) {
+					poolWaitReason = reasonText
+					poolWaitSince = time.Now()
+					poolWaitRounds = 0
+					continue
+				}
 				delay := nextMailboxRetryDelay(providerName)
 				if delay == nil {
+					// Transient baseline/network failures release the allocation
+					// without leaving a cooldown resource behind. Don't fail the
+					// whole worker (two early failures stop batch scheduling);
+					// retry a few times with a short pause instead.
+					if mailboxTransientRounds < 4 && (strings.Contains(reasonText, "基线失败") ||
+						strings.Contains(strings.ToLower(reasonText), "mailbox_transient") ||
+						strings.Contains(strings.ToLower(reasonText), "context deadline exceeded") ||
+						strings.Contains(strings.ToLower(reasonText), "timeout")) {
+						mailboxTransientRounds++
+						wl.Log(fmt.Sprintf("邮箱接口临时失败，%.1f 秒后换邮箱重试 (%d/4): %s", 1.5, mailboxTransientRounds, truncateRunes(reasonText, 160)), Level("warning"))
+						if sleepCancelable(1.5, wl.IsCancelRequested) {
+							return regWorkerResult{cancelled: true}
+						}
+						continue
+					}
 					return workerError(errors.New(firstNonEmptyStr(failureReason, "没有可用邮箱")))
 				}
 				waitSeconds := *delay
@@ -955,7 +1117,6 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 					waitSeconds = 300
 				}
 				failureHint := registrationFailureHint(failureReason)
-				reasonText := firstNonEmptyStr(failureReason, "未知错误")
 				msg := fmt.Sprintf("邮箱池冷却/占用中，等待 %.1f 秒后换下一个邮箱（上次失败原因: %s）", waitSeconds, reasonText)
 				if failureHint != "" {
 					msg += "；" + failureHint
@@ -965,6 +1126,12 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 					return regWorkerResult{cancelled: true}
 				}
 				continue
+			}
+			if releasedAllocation != "" {
+				poolWaitReason = ""
+				poolWaitSince = time.Time{}
+				poolWaitRounds = 0
+				mailboxTransientRounds = 0
 			}
 			if transientMailbox {
 				transientFailures++

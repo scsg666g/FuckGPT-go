@@ -537,6 +537,7 @@ func RecoverPendingMailbox(resourceID int, proxy string, otpTimeout int, enable2
 	if existingTOTP != "" {
 		logFn("检测到本地已有恢复账号，登录时将复用已保存的 TOTP 密钥")
 	}
+	mfaRequiredNoSecret := false
 	timeout := otpTimeout
 	if timeout < 30 {
 		timeout = 30
@@ -577,14 +578,27 @@ func RecoverPendingMailbox(resourceID int, proxy string, otpTimeout int, enable2
 			errorsList = append(errorsList, "方案A失败: "+errorText)
 			steps = append(steps, "reset_password:"+errorText)
 			logFn("方案 A 失败: " + errorText)
+			if existingTOTP == "" {
+				lowered := strings.ToLower(errorText)
+				if strings.Contains(errorText, "缺少 TOTP 密钥") || strings.Contains(lowered, "2fa/mfa") ||
+					strings.Contains(lowered, "mfa_challenge") || strings.Contains(lowered, "totp") {
+					mfaRequiredNoSecret = true
+				}
+			}
 			return
 		}
 		loginResult = res
 		steps = append(steps, "login_with_new_password:ok")
 	}()
 
+	if mfaRequiredNoSecret {
+		msg := "检测到账号已开启 2FA/MFA，但本地缺少 TOTP 密钥，跳过后续登录恢复方案"
+		errorsList = append(errorsList, msg)
+		steps = append(steps, "skip_remaining_mfa_without_secret")
+		logFn(msg)
+	}
 	// 方案 B：邮箱验证码免密登录
-	if loginResult == nil {
+	if loginResult == nil && !mfaRequiredNoSecret {
 		func() {
 			defer func() {
 				if rec := recover(); rec != nil {
@@ -690,7 +704,7 @@ func RecoverPendingMailbox(resourceID int, proxy string, otpTimeout int, enable2
 	}
 
 	// 方案 C：post_login_add_password 补设密码后登录
-	if loginResult == nil && !passwordSaved {
+	if loginResult == nil && !passwordSaved && !mfaRequiredNoSecret {
 		func() {
 			defer func() {
 				if rec := recover(); rec != nil {

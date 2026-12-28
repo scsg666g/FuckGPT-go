@@ -32,7 +32,7 @@ const (
 	sentinelFrameVersion = "20260219f9f6"
 	whamUsageURL         = "https://chatgpt.com/backend-api/wham/usage"
 	whamUsageUA          = "codex_cli_rs/0.76.0 (Debian 13.0.0; x86_64) WindowsTerminal"
-	chatGPTUserAgent     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+	chatGPTUserAgent     = chatGPTProtocolUA
 )
 
 func sentinelSDKURL() string {
@@ -522,9 +522,24 @@ func chatgptCheckValid(account map[string]any, ctx *checkContext) (bool, map[str
 			if se, ok := err.(*httpStatusError); ok && se != nil {
 				statusCode = se.StatusCode
 			}
-			if statusCode == 401 || statusCode == 403 {
+			if statusCode == 401 {
 				lastAuthOverview = authFailureOverview(err, statusCode)
 				break
+			}
+			if statusCode == 403 {
+				// HTTP 403 from chatgpt.com is frequently a Cloudflare/WAF
+				// rejection of the proxy exit IP, not proof that the account
+				// token is invalid. Only treat it as a definitive auth failure
+				// when the response body carries an auth-failure marker;
+				// otherwise keep it as a retryable proxy/network error so the
+				// account isn't falsely marked 失效 after a successful login.
+				candidate := authFailureOverview(err, statusCode)
+				if core.Str(candidate["failure_code"]) != "credential_invalid" {
+					lastAuthOverview = candidate
+					break
+				}
+				lastError = fmt.Errorf("HTTP 403（代理出口可能被 Cloudflare/WAF 拦截，账户凭证未确认失效）: %s", truncateText(err.Error(), 200))
+				continue
 			}
 		}
 		if lastAuthOverview != nil && tokenIndex >= len(tokenCandidates)-1 {
@@ -1000,7 +1015,7 @@ func fetchProfileHTTP(accessToken, proxy string) (bool, map[string]any) {
 		return false, map[string]any{}
 	}
 	client := newHTTPClient(proxy, 20*time.Second, false)
-	client.ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+	client.ua = chatGPTUserAgent
 	resp, err := client.getTimeout("https://chatgpt.com/backend-api/me", map[string]string{
 		"authorization": "Bearer " + accessToken,
 		"accept":        "application/json",
@@ -1051,13 +1066,19 @@ func fetchChatGPTAccountState(accessToken, sessionToken, cookies, chatgptAccount
 				state["profile"] = profile
 			} else {
 				statusCode := core.ToInt(profile["status_code"], 0)
-				if statusCode == 401 || statusCode == 403 {
+				if statusCode == 401 {
 					state["valid"] = false
+				} else if statusCode == 403 {
+					// Proxy/WAF rejection: account validity is unknown, not invalid.
+					state["valid"] = nil
+					state["last_error"] = fmt.Sprintf("HTTP 403（代理出口可能被 Cloudflare/WAF 拦截，账户凭证未确认失效）: %v", profile)
 				} else {
 					state["valid"] = nil
 				}
 				state["profile_error"] = profile
-				state["last_error"] = fmt.Sprint(profile)
+				if _, exists := state["last_error"]; !exists {
+					state["last_error"] = fmt.Sprint(profile)
+				}
 			}
 		}
 	} else {

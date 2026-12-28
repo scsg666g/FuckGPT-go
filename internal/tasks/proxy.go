@@ -221,6 +221,9 @@ func isRetryableNetworkError(err error) bool {
 		"eof occurred", "temporary failure", "network", "网络", "ssl", "tls", "503",
 		"service unavailable", "bad gateway", "502", "504", "无法连接", "连接失败", "连接被拒绝",
 		"no route to host", "name resolution", "getaddrinfo",
+		// Cloudflare/WAF proxy exit rejection: retry with a fresh exit IP
+		// instead of treating the account credentials as invalid.
+		"http 403", "403 forbidden", "cloudflare", "just a moment",
 	} {
 		if strings.Contains(text, token) {
 			return true

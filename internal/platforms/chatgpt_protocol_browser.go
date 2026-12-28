@@ -280,7 +280,7 @@ func (w *chatGPTProtocolRegister) browserBootstrapLoginSession(email string) (st
 // sentinelHeaders returns Sentinel headers using the browser SDK when a
 // browser page is attached, otherwise the pure-Go legacy generator.
 func (w *chatGPTProtocolRegister) sentinelHeaders(flow string) (map[string]string, error) {
-	if w.browserPage != nil {
+	if w.browserPage != nil && !w.browserSentinelDisabled {
 		w.syncSessionToBrowser()
 		current := strings.ToLower(w.browserPage.location())
 		if !strings.Contains(current, "auth.openai.com") {
@@ -288,15 +288,21 @@ func (w *chatGPTProtocolRegister) sentinelHeaders(flow string) (map[string]strin
 			if target == "" || !strings.Contains(target, "auth.openai.com") {
 				target = openAIAuth + "/about-you"
 			}
-			_ = w.browserPage.navigate(target, 30*time.Second)
+			if navErr := w.browserPage.navigate(target, 12*time.Second); navErr != nil {
+				w.log(fmt.Sprintf("浏览器 Sentinel 页面不可用，后续改用纯 Go Sentinel: %s", truncateText(navErr.Error(), 120)))
+				w.browserSentinelDisabled = true
+			}
 			w.exportBrowserCookies()
 		}
-		headers, err := browserSentinelHeaders(w.browserPage, flow, w.log)
-		if err == nil {
-			w.exportBrowserCookies()
-			return headers, nil
+		if !w.browserSentinelDisabled {
+			headers, err := browserSentinelHeaders(w.browserPage, flow, w.log)
+			if err == nil {
+				w.exportBrowserCookies()
+				return headers, nil
+			}
+			w.log(fmt.Sprintf("Browser Sentinel token 生成失败，后续改用纯 Go Sentinel: %s", truncateText(err.Error(), 160)))
+			w.browserSentinelDisabled = true
 		}
-		w.log(fmt.Sprintf("Browser Sentinel token 生成失败，回退纯 Go Sentinel: %s", truncateText(err.Error(), 160)))
 	}
 	return w.sentinel.buildHeaders(w.deviceID, flow)
 }
@@ -442,9 +448,20 @@ func (w *chatGPTProtocolRegister) browserOpenPage(target string) {
 	w.syncSessionToBrowser()
 	current := w.browserPage.location()
 	if current != t {
-		if err := w.browserPage.navigate(t, 35*time.Second); err != nil {
+		if err := w.browserPage.navigate(t, 15*time.Second); err != nil {
 			w.log(fmt.Sprintf("浏览器页面同步导航失败（继续）: %s", truncateText(err.Error(), 120)))
 		}
 	}
 	w.exportBrowserCookies()
+}
+
+// syncBrowserAuthPage keeps the browser tab aligned with protocol auth steps
+// only while browser Sentinel still works. After a Sentinel failure the pure
+// HTTP session drives the flow on its own (the tab is still used for callback
+// and session fetch attempts).
+func (w *chatGPTProtocolRegister) syncBrowserAuthPage(target string) {
+	if w.browserPage == nil || w.browserSentinelDisabled {
+		return
+	}
+	w.browserOpenPage(target)
 }

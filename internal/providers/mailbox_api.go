@@ -425,8 +425,26 @@ func NewApiMailboxPool(poolText, poolFile, stateFile string, allowReuse bool, po
 	if p.OTPSettleSeconds < 0 {
 		p.OTPSettleSeconds = 0
 	}
-	p.client = newProxyHTTPClient(proxy, time.Duration(p.RequestTimeout*float64(time.Second)), nil)
+	p.client = newAPIMailboxHTTPClient(proxy, time.Duration(p.RequestTimeout*float64(time.Second)))
 	return p
+}
+
+// newAPIMailboxHTTPClient builds an HTTP client with keep-alives disabled for
+// shared API mailbox endpoints (api798 etc.). Reusing idle connections to this
+// CDN intermittently hangs waiting for response headers until the 15s client
+// timeout; a fresh connection per poll was consistently fast (1-4s).
+func newAPIMailboxHTTPClient(proxy string, timeout time.Duration) *http.Client {
+	transport := &http.Transport{DisableKeepAlives: true}
+	if text := strings.TrimSpace(proxy); text != "" {
+		if parsed, err := url.Parse(text); err == nil {
+			transport.Proxy = http.ProxyURL(parsed)
+		}
+	}
+	client := &http.Client{Transport: transport}
+	if timeout > 0 {
+		client.Timeout = timeout
+	}
+	return client
 }
 
 // ApiMailboxPoolFromConfig mirrors ApiMailboxPool.from_config.
@@ -829,10 +847,11 @@ func (p *ApiMailboxPool) RequestEntry(entry ApiMailboxEntry) (any, string, error
 			headers["Referer"] = entry.Referer
 		}
 	}
-	if entry.Provider == "icloud" || shareProvider(entry.APIURL) != "" {
-		headers["Cache-Control"] = "no-cache, no-store"
-		headers["Pragma"] = "no-cache"
-	}
+	// Always bypass intermediary/CDN caches for OTP mailbox endpoints. A stale
+	// cached response makes WaitForCode ignore a freshly delivered code until
+	// cache expiry (observed 90-170s delays during registration/recovery).
+	headers["Cache-Control"] = "no-cache, no-store"
+	headers["Pragma"] = "no-cache"
 	req, err := http.NewRequest(http.MethodGet, entry.APIURL, nil)
 	if err != nil {
 		return nil, "", err
@@ -842,7 +861,7 @@ func (p *ApiMailboxPool) RequestEntry(entry ApiMailboxEntry) (any, string, error
 	}
 	client := p.client
 	if client == nil {
-		client = newProxyHTTPClient(p.Proxy, time.Duration(p.RequestTimeout*float64(time.Second)), nil)
+		client = newAPIMailboxHTTPClient(p.Proxy, time.Duration(p.RequestTimeout*float64(time.Second)))
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -874,6 +893,32 @@ func (p *ApiMailboxPool) request(entry ApiMailboxEntry) (any, string, error) {
 		return nil, "", err
 	}
 	return p.RequestEntry(entry)
+}
+
+// requestWithRetries retries transient HTTP/timeout failures immediately with
+// a short backoff. Shared API mailbox endpoints frequently time out on the
+// first connection attempt and succeed a fraction of a second later; without
+// this the WaitForCode loop slept a full poll interval after each timeout and
+// could take the entire 120s OTP deadline to obtain an already-delivered code.
+func (p *ApiMailboxPool) requestWithRetries(entry ApiMailboxEntry, attempts int, delay time.Duration) (any, string, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var payload any
+	var raw string
+	var rerr error
+	for i := range attempts {
+		payload, raw, rerr = p.request(entry)
+		if rerr == nil || IsMailboxInvalid(rerr) {
+			return payload, raw, rerr
+		}
+		if i < attempts-1 {
+			if serr := p.sleepInterruptibly(delay.Seconds() * float64(i+1)); serr != nil {
+				return nil, "", serr
+			}
+		}
+	}
+	return payload, raw, rerr
 }
 
 // SleepInterruptibly mirrors ApiMailboxPool._sleep_interruptibly.
@@ -1191,7 +1236,11 @@ func (p *ApiMailboxPool) GetCurrentIDs(account MailboxAccount) (map[string]bool,
 		return nil, err
 	}
 	lastError := ""
-	for attempt := range 2 {
+	// Shared API mailbox endpoints (api798 etc.) regularly hiccup under burst
+	// concurrency; 2 tries only ~0.5s apart was not enough and caused whole
+	// registrations to abort before submitting the email. Retry with a short
+	// backoff before surfacing a transient mailbox error.
+	for attempt := range 4 {
 		payload, raw, rerr := p.request(entry)
 		if rerr == nil {
 			return Signatures(payload, raw), nil
@@ -1200,8 +1249,10 @@ func (p *ApiMailboxPool) GetCurrentIDs(account MailboxAccount) (map[string]bool,
 			return nil, rerr
 		}
 		lastError = strings.TrimSpace(rerr.Error())
-		if attempt == 0 {
-			time.Sleep(500 * time.Millisecond)
+		if attempt < 3 {
+			if serr := p.sleepInterruptibly(float64(attempt+1) * 0.8); serr != nil {
+				return nil, serr
+			}
 		}
 	}
 	return nil, &MailboxTransientError{Message: "获取邮箱当前邮件基线失败: " + lastError}
@@ -1286,7 +1337,7 @@ func (p *ApiMailboxPool) WaitForCode(account MailboxAccount, keyword string, tim
 		if cerr := p.raiseIfCancelled(); cerr != nil {
 			return "", cerr
 		}
-		payload, raw, rerr := p.request(entry)
+		payload, raw, rerr := p.requestWithRetries(entry, 2, 400*time.Millisecond)
 		if rerr != nil {
 			if IsMailboxInvalid(rerr) {
 				return "", rerr

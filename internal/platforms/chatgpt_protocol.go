@@ -8,8 +8,44 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
+
+// OTP triggers (email-otp/send, resend, password send-otp) are globally paced,
+// mirroring the Python implementation's _pace_otp_trigger() anti-burst guard.
+// Without this, high-concurrency batches fire dozens of OTP emails at once and
+// trigger OpenAI rate_limit_exceeded / risk controls.
+const chatGPTOtpTriggerMinInterval = 1500 * time.Millisecond
+
+var (
+	chatGPTOtpTriggerMu     sync.Mutex
+	chatGPTOtpLastTriggerAt time.Time
+)
+
+func paceChatGPTOtpTrigger(cancelCheck func() bool) error {
+	chatGPTOtpTriggerMu.Lock()
+	defer chatGPTOtpTriggerMu.Unlock()
+	if !chatGPTOtpLastTriggerAt.IsZero() {
+		wait := chatGPTOtpTriggerMinInterval - time.Since(chatGPTOtpLastTriggerAt)
+		for wait > 0 {
+			if cancelCheck != nil && cancelCheck() {
+				return fmt.Errorf("任务已取消")
+			}
+			step := 50 * time.Millisecond
+			if wait < step {
+				step = wait
+			}
+			time.Sleep(step)
+			wait -= step
+		}
+	}
+	if cancelCheck != nil && cancelCheck() {
+		return fmt.Errorf("任务已取消")
+	}
+	chatGPTOtpLastTriggerAt = time.Now()
+	return nil
+}
 
 var chatGPTFirstNames = []string{
 	"James", "John", "Robert", "Michael", "David", "William", "Richard",
@@ -25,7 +61,9 @@ var chatGPTLastNames = []string{
 func chatGPTRandomProfile() (string, string) {
 	name := randomFrom(chatGPTFirstNames) + " " + randomFrom(chatGPTLastNames)
 	age := randIntRange(24, 36)
-	birth := time.Now().AddDate(0, 0, -age*365)
+	// Add a random day offset so accounts don't all share the exact
+	// age*365-day birthday pattern (anti-clustering fingerprint).
+	birth := time.Now().AddDate(0, 0, -(age*365 + randIntRange(0, 364)))
 	return name, birth.Format("2006-01-02")
 }
 
@@ -222,7 +260,9 @@ func (s *openAISentinelClient) buildHeaders(deviceID, flow string) (map[string]s
 // ChatGPTProtocolRegister
 // ---------------------------------------------------------------------------
 
-const chatGPTProtocolUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+// Keep this aligned with the installed Chrome major version used by
+// chromedp; a stale UA creates a UA/Client-Hints mismatch fingerprint.
+const chatGPTProtocolUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 
 type chatGPTProtocolRegister struct {
 	proxy            string
@@ -237,6 +277,11 @@ type chatGPTProtocolRegister struct {
 	authPageURL      string
 	refreshBeforeIDs func()
 	browserPage      *browserPage
+	// browserSentinelDisabled is set after the browser Sentinel SDK fails once
+	// for this worker. Subsequent auth calls use the pure-Go Sentinel generator
+	// immediately instead of paying another SDK wait timeout, and skip page
+	// synchronization that would only fail with the same broken browser tab.
+	browserSentinelDisabled bool
 }
 
 func newChatGPTProtocolRegister(proxy string, otpCallback func() (string, error), logFn func(string), cancelCheck func() bool) *chatGPTProtocolRegister {
@@ -268,6 +313,10 @@ func (w *chatGPTProtocolRegister) checkCancelled() error {
 		return fmt.Errorf("任务已取消")
 	}
 	return nil
+}
+
+func (w *chatGPTProtocolRegister) isCancelled() bool {
+	return w.cancelCheck != nil && w.cancelCheck()
 }
 
 func (w *chatGPTProtocolRegister) commonHeaders(referer string) map[string]string {
@@ -451,7 +500,7 @@ func (w *chatGPTProtocolRegister) registerPassword(email, password string) (map[
 	}
 	headers := w.commonHeaders(targetReferer)
 	if w.browserPage != nil {
-		w.browserOpenPage(targetReferer)
+		w.syncBrowserAuthPage(targetReferer)
 	}
 	sentinelHeaders, err := w.sentinelHeaders("username_password_create")
 	if err != nil {
@@ -491,6 +540,9 @@ func (w *chatGPTProtocolRegister) preparePasswordRegistration(email, password, r
 	}
 	currentAuthURL = w.rememberAuthURL(response, passwordURL)
 	w.syncDeviceID()
+	if err := paceChatGPTOtpTrigger(w.isCancelled); err != nil {
+		return "", err
+	}
 	passwordResult, err := w.registerPassword(email, password)
 	if err != nil {
 		return "", err
@@ -515,6 +567,9 @@ func (w *chatGPTProtocolRegister) preparePasswordRegistration(email, password, r
 }
 
 func (w *chatGPTProtocolRegister) resendOTP(otpPageURL string) error {
+	if err := paceChatGPTOtpTrigger(w.isCancelled); err != nil {
+		return err
+	}
 	referer := firstNonEmptyStr(otpPageURL, w.authPageURL, openAIAuth+"/email-verification")
 	headers := w.commonHeaders(referer)
 	lastError := "重新发送邮箱验证码失败"
@@ -554,7 +609,7 @@ func (w *chatGPTProtocolRegister) validateOTP(code, referer string) (map[string]
 	target := firstNonEmptyStr(referer, w.authPageURL, openAIAuth+"/email-verification")
 	headers := w.commonHeaders(target)
 	if w.browserPage != nil {
-		w.browserOpenPage(target)
+		w.syncBrowserAuthPage(target)
 	}
 	sentinelHeaders, err := w.sentinelHeaders("email_otp_validate")
 	if err != nil {
@@ -634,7 +689,7 @@ func (w *chatGPTProtocolRegister) createAccount(name, birthdate, referer, refres
 		}
 		headers := w.commonHeaders(targetReferer)
 		if w.browserPage != nil {
-			w.browserOpenPage(targetReferer)
+			w.syncBrowserAuthPage(targetReferer)
 		}
 		sentinelHeaders, err := w.sentinelHeaders("oauth_create_account")
 		if err != nil {
@@ -688,7 +743,7 @@ func (w *chatGPTProtocolRegister) sessionResult(email, password string) (map[str
 	var lastResp *httpResponse
 	payload := map[string]any{}
 	accessToken := ""
-	if w.browserPage != nil {
+	if w.browserPage != nil && !w.browserSentinelDisabled {
 		if browserPayload := w.browserSessionPayload(); browserPayload != nil {
 			payload = browserPayload
 			accessToken = strings.TrimSpace(strVal(payload["accessToken"]))
@@ -902,6 +957,19 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 		w.log("OTP 校验后进入已有认证回调分支，跳过创建账号资料")
 		resolvedCallback = nextURL
 	case "challenge":
+		lowerPage := strings.ToLower(pageKind)
+		lowerPath := strings.ToLower(nextPath)
+		// Diagnostic context for the new OpenAI signup MFA challenge step:
+		// log factor payload + rendered page text so we can see whether the
+		// challenge offers an email-OTP path we can complete automatically.
+		pagePayload := mapVal(mapVal(validation["page"])["payload"])
+		w.log("挑战步骤响应: " + truncateText(marshalCompact(pagePayload), 500))
+		if lowerPage == "mfa_challenge" || strings.HasPrefix(lowerPath, "/mfa-challenge") {
+			return nil, fmt.Errorf("检测到已有账号且已开启 2FA/MFA（mfa_challenge: %s），无法继续新账号注册，已归档并跳过该邮箱", nextPath)
+		}
+		if lowerPage == "add_phone" || lowerPath == "/add-phone" {
+			return nil, fmt.Errorf("检测到已有账号或需要手机验证（add_phone: %s），无法继续新账号注册，已归档并跳过该邮箱", nextPath)
+		}
 		return nil, fmt.Errorf("OTP 校验后需要额外验证步骤: page=%s path=%s", firstNonEmptyStr(nextPage, "-"), firstNonEmptyStr(nextPath, "-"))
 	default:
 		return nil, fmt.Errorf("OTP 校验后进入未预期的认证步骤: page=%s path=%s", firstNonEmptyStr(nextPage, "-"), firstNonEmptyStr(nextPath, "-"))
@@ -1017,7 +1085,7 @@ func (w *chatGPTProtocolRegister) authPost(path string, body any, referer, flow 
 	headers := w.commonHeaders(referer)
 	if flow != "" {
 		if w.browserPage != nil {
-			w.browserOpenPage(referer)
+			w.syncBrowserAuthPage(referer)
 		}
 		sentinelHeaders, err := w.sentinelHeaders(flow)
 		if err != nil {
@@ -1084,6 +1152,9 @@ func (w *chatGPTProtocolRegister) bootstrapLoginSession(email string) (string, e
 }
 
 func (w *chatGPTProtocolRegister) sendEmailOTP() error {
+	if err := paceChatGPTOtpTrigger(w.isCancelled); err != nil {
+		return err
+	}
 	referer := openAIAuth + "/email-verification"
 	for _, item := range []struct {
 		path    string
@@ -1126,7 +1197,7 @@ func (w *chatGPTProtocolRegister) completeCallback(continueURL string) error {
 	} else if resp != nil {
 		httpErr = fmt.Errorf("协议回调请求失败 HTTP %d", resp.StatusCode)
 	}
-	if w.browserPage != nil {
+	if w.browserPage != nil && !w.browserSentinelDisabled {
 		msg := "未知错误"
 		if httpErr != nil {
 			msg = httpErr.Error()
@@ -1325,17 +1396,30 @@ func (w *chatGPTProtocolRegister) loginExisting(opts protocolLoginOptions) (map[
 					return nil, err
 				}
 				w.log("等待登录邮箱验证码...")
-				code, cbErr := w.otpCallback()
-				if cbErr != nil {
-					return nil, cbErr
+				var otpErr error
+				for otpAttempt := 1; otpAttempt <= 2; otpAttempt++ {
+					code, cbErr := w.otpCallback()
+					if cbErr != nil {
+						return nil, cbErr
+					}
+					code = strings.TrimSpace(code)
+					if code == "" {
+						return nil, fmt.Errorf("未获取到登录邮箱验证码")
+					}
+					data, otpErr = w.authPost("/api/accounts/email-otp/validate", map[string]any{"code": code}, openAIAuth+"/email-verification", "email_otp_validate")
+					if otpErr == nil {
+						break
+					}
+					lowerErr := strings.ToLower(otpErr.Error())
+					retryable := strings.Contains(lowerErr, "wrong_email_otp_code") || strings.Contains(lowerErr, "invalid code") ||
+						strings.Contains(lowerErr, "expired") || strings.Contains(lowerErr, "incorrect code")
+					if !retryable || otpAttempt >= 2 {
+						return nil, otpErr
+					}
+					w.log(fmt.Sprintf("登录验证码校验失败，重新读取最新验证码重试 (%d/2): %s", otpAttempt+1, truncateText(otpErr.Error(), 140)))
 				}
-				code = strings.TrimSpace(code)
-				if code == "" {
-					return nil, fmt.Errorf("未获取到登录邮箱验证码")
-				}
-				data, err = w.authPost("/api/accounts/email-otp/validate", map[string]any{"code": code}, openAIAuth+"/email-verification", "email_otp_validate")
-				if err != nil {
-					return nil, err
+				if otpErr != nil {
+					return nil, otpErr
 				}
 				otpUsed = true
 				if authMode != "" {
@@ -1504,6 +1588,9 @@ func (w *chatGPTProtocolRegister) resetPasswordExisting(email, newPassword, totp
 	// page only for bootstrap/authorize where auth_page tokens are obtained.
 	w.browserPage = nil
 	w.log("请求重置密码邮箱验证码...")
+	if err := paceChatGPTOtpTrigger(w.isCancelled); err != nil {
+		return nil, err
+	}
 	sendPayload, err := w.authPost("/api/accounts/password/send-otp", map[string]any{}, passwordURL, "authorize_continue")
 	if err != nil {
 		return nil, err
@@ -1609,7 +1696,7 @@ func (w *chatGPTProtocolRegister) resetPasswordExisting(email, newPassword, totp
 		resetURL = openAIAuth + "/reset-password?auth_page=" + url.QueryEscape(resetToken)
 	}
 	if w.browserPage != nil {
-		w.browserOpenPage(resetURL)
+		w.syncBrowserAuthPage(resetURL)
 	}
 	w.log("正在提交新密码...")
 	if _, err := w.authPost("/api/accounts/password/reset", map[string]any{"password": password}, resetURL, "password_reset"); err != nil {
@@ -1684,9 +1771,12 @@ func (w *chatGPTProtocolRegister) addPasswordExisting(email, newPassword, totpSe
 	w.rememberAuthURL(pageResp, verifyURL)
 	w.syncDeviceID()
 	if w.browserPage != nil {
-		w.browserOpenPage(verifyURL)
+		w.syncBrowserAuthPage(verifyURL)
 	}
 	w.log("请求补设密码邮箱验证码...")
+	if err := paceChatGPTOtpTrigger(w.isCancelled); err != nil {
+		return nil, err
+	}
 	headers := w.commonHeaders(verifyURL)
 	sentinelHeaders, err := w.sentinelHeaders("authorize_continue")
 	if err != nil {
@@ -1747,7 +1837,7 @@ func (w *chatGPTProtocolRegister) addPasswordExisting(email, newPassword, totpSe
 	}
 	resetURL := openAIAuth + "/reset-password?auth_page=" + url.QueryEscape(token)
 	if w.browserPage != nil {
-		w.browserOpenPage(resetURL)
+		w.syncBrowserAuthPage(resetURL)
 	}
 	w.log("正在设置新密码...")
 	if _, err := w.authPost("/api/accounts/password/add", map[string]any{"password": password}, resetURL, "password_reset"); err != nil {

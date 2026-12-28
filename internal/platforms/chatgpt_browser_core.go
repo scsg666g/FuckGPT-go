@@ -547,9 +547,12 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 	if logFn == nil {
 		logFn = func(string) {}
 	}
-	if !page.waitFor(sentinelSDKPredicate, 20*time.Second) {
+	// The official SDK normally initializes in under a second after the auth
+	// page finishes loading. If it is absent, don't block 35s per auth call:
+	// pure-Go Sentinel fallback works and the caller caches this incapacity.
+	if !page.waitFor(sentinelSDKPredicate, 3*time.Second) {
 		logFn("Browser Protocol 页面未发现 Sentinel SDK，等待官方脚本初始化...")
-		if !page.waitFor(sentinelSDKPredicate, 15*time.Second) {
+		if !page.waitFor(sentinelSDKPredicate, 2*time.Second) {
 			return nil, fmt.Errorf("Browser Protocol Sentinel SDK 初始化失败: 等待 SentinelSDK 超时")
 		}
 	}
@@ -570,7 +573,7 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 		if coreTruthy(result["sdkMissing"]) {
 			lastErr = fmt.Errorf("Browser Protocol Sentinel SDK 未返回 token 对象")
 			if attempt < 3 {
-				page.waitFor(sentinelSDKPredicate, 10*time.Second)
+				page.waitFor(sentinelSDKPredicate, 2*time.Second)
 			}
 			continue
 		}

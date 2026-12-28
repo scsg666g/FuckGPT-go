@@ -384,9 +384,25 @@ func (s *AutoRegisterService) run(stopCh chan struct{}, done chan struct{}) {
 	for !stopRequested(stopCh) {
 		cfg := GetAutoRegisterConfig()
 		if !pythonTruthy(cfg["auto_register_enabled"]) {
-			s.log("自动注册开关已关闭，服务停止", "info")
-			finalStatus = "stopped"
-			return
+			// Keep the loop alive for automatic pending-review recovery when
+			// only auto_register_recovery_enabled is turned on. Previously the
+			// loop exited immediately and the recovery toggle silently did
+			// nothing unless full auto registration was also running.
+			if !pythonTruthy(cfg["auto_register_recovery_enabled"]) {
+				s.log("自动注册与待复核恢复开关均已关闭，服务停止", "info")
+				finalStatus = "stopped"
+				return
+			}
+			s.setStatus("waiting")
+			s.maybeAutoRecovery(cfg)
+			poll := anyRegisterInt(cfg["auto_register_poll_seconds"], 15)
+			if poll < 2 {
+				poll = 2
+			}
+			if waitStop(stopCh, float64(poll)) {
+				break
+			}
+			continue
 		}
 		s.reapActive(cfg)
 		provider := s.resolveProvider(cfg)
@@ -1558,6 +1574,10 @@ func (s *AutoRegisterService) reapActive(cfg map[string]any) {
 
 // Snapshot mirrors AutoRegisterService.snapshot.
 func (s *AutoRegisterService) Snapshot() map[string]any {
+	// Make persisted stats/email states visible immediately after a restart
+	// even while the service is stopped, so the UI doesn't flash zeros until
+	// the start button is pressed.
+	s.loadStates()
 	cfg := GetAutoRegisterConfig()
 	s.reapActive(cfg)
 	provider := s.resolveProvider(cfg)
