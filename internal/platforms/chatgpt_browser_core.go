@@ -120,9 +120,11 @@ func withBrowser(proxy string, headless bool, userDataDir, cdpURL, userAgent str
 	defer allocCancel()
 	ctx, ctxCancel := chromedp.NewContext(allocCtx)
 	defer ctxCancel()
-	startCtx, startCancel := context.WithTimeout(ctx, 45*time.Second)
-	defer startCancel()
-	if err := chromedp.Run(startCtx); err != nil {
+	// Do NOT pass a timeout context to the first chromedp.Run: chromedp binds
+	// the allocated browser/tab lifetime to that first context. A 45s startup
+	// timeout silently killed the whole browser mid-registration (OTP wait or
+	// account creation), producing "context canceled" failures.
+	if err := chromedp.Run(ctx); err != nil {
 		return fmt.Errorf("启动 Chrome 失败: %w", err)
 	}
 	applyBrowserNetworkBlocking(ctx)
@@ -286,7 +288,14 @@ func (p *browserPage) evalString(expr string) (string, error) {
 }
 
 func (p *browserPage) evalValue(expr string, out any) error {
-	ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
+	return p.evalValueWithTimeout(expr, out, 15*time.Second)
+}
+
+func (p *browserPage) evalValueWithTimeout(expr string, out any, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, timeout)
 	defer cancel()
 	return chromedp.Run(ctx, chromedp.Evaluate(expr, out, evalAwaitPromise))
 }
@@ -550,9 +559,9 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 	// The official SDK normally initializes in under a second after the auth
 	// page finishes loading. If it is absent, don't block 35s per auth call:
 	// pure-Go Sentinel fallback works and the caller caches this incapacity.
-	if !page.waitFor(sentinelSDKPredicate, 3*time.Second) {
+	if !page.waitFor(sentinelSDKPredicate, 10*time.Second) {
 		logFn("Browser Protocol 页面未发现 Sentinel SDK，等待官方脚本初始化...")
-		if !page.waitFor(sentinelSDKPredicate, 2*time.Second) {
+		if !page.waitFor(sentinelSDKPredicate, 5*time.Second) {
 			return nil, fmt.Errorf("Browser Protocol Sentinel SDK 初始化失败: 等待 SentinelSDK 超时")
 		}
 	}
@@ -563,7 +572,10 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
 		result = map[string]any{}
-		if err := page.evalValue(expr, &result); err != nil {
+		// sentinelTokenJS enforces a 25s token timeout plus a 12s session
+		// observer timeout; give the CDP evaluate enough headroom instead of
+		// aborting it at the generic 15s eval timeout.
+		if err := page.evalValueWithTimeout(expr, &result, 45*time.Second); err != nil {
 			lastErr = fmt.Errorf("Browser Protocol Sentinel token 评估失败: %w", err)
 			if attempt < 3 {
 				time.Sleep(time.Duration(attempt) * time.Second)

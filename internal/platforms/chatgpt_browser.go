@@ -151,53 +151,60 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		return nil, fmt.Errorf("Browser Protocol 未进入 OpenAI Auth Origin")
 	}
 	ctx.log("Browser Protocol: 页面内 Fetch 提交注册密码")
-	passwordHeaders := map[string]string{"accept": "application/json", "content-type": "application/json"}
-	for k, v := range mustSentinelHeaders(page, "username_password_create", ctx) {
-		passwordHeaders[k] = v
+	passwordHeaders, err := browserSentinelHeadersForRegister(page, "username_password_create", deviceID, ctx)
+	if err != nil {
+		return nil, err
 	}
 	pwRes := fetchJSON(page, openAIAPIEndpoints["register"], "POST", map[string]any{
 		"username": email, "password": password,
 	}, passwordHeaders)
+	resumeViaOTP := false
+	otpPageURL := finalURL
+	var validation map[string]any
 	if !pwRes.OK || !isEmptyValue(mapVal(pwRes.Data)["error"]) {
 		errText := chatGPTBrowserResponseError(pwRes)
 		lowered := strings.ToLower(errText)
 		if strings.Contains(lowered, "already") || strings.Contains(lowered, "exists") || strings.Contains(lowered, "user_exists") {
 			return nil, fmt.Errorf("检测到已有账号: Browser Protocol 设置密码失败: %s", errText)
 		}
-		return nil, fmt.Errorf("Browser Protocol 设置密码失败: %s", errText)
+		if !strings.Contains(lowered, "invalid_auth_step") {
+			return nil, fmt.Errorf("Browser Protocol 设置密码失败: %s", errText)
+		}
+		// The address may have submitted a password/OTP in an earlier run.
+		// Mirror the protocol flow: resume this auth session with an email OTP
+		// instead of failing and sending the mailbox back to pending_review.
+		ctx.log("检测到邮箱已提交过注册，改用邮箱验证码继续完成注册")
+		resumeViaOTP = true
+		if resendErr := browserResendOTP(page, ctx); resendErr != nil {
+			ctx.log("重新发送邮箱验证码失败: " + truncateText(resendErr.Error(), 140))
+		}
+		otpPageURL = finalURL
+		ctx.log("等待 Outlook 验证码...")
+		validation, err = browserWaitAndValidateOTP(page, otpPageURL, deviceID, ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		passwordContinue := strings.TrimSpace(strVal(mapVal(pwRes.Data)["continue_url"]))
+		if passwordContinue == "" {
+			return nil, fmt.Errorf("Browser Protocol 设置密码成功但缺少 OTP 跳转地址")
+		}
+		if ctx.cancelled() {
+			return nil, fmt.Errorf("任务已取消")
+		}
+		ctx.log("ChatGPT 登录密码设置成功，验证码已触发")
+		ctx.log("Browser Protocol: 跟随 OTP 发送导航")
+		otpPageURL = urlJoin(openAIAuth, passwordContinue)
+		if err := page.navigate(otpPageURL, 45*time.Second); err != nil {
+			ctx.log(fmt.Sprintf("Browser Protocol OTP 页导航状态: %s", truncateText(err.Error(), 120)))
+		}
+		ctx.log("Browser Protocol: 等待邮箱验证码")
+		validation, err = browserWaitAndValidateOTP(page, otpPageURL, deviceID, ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	passwordContinue := strings.TrimSpace(strVal(mapVal(pwRes.Data)["continue_url"]))
-	if passwordContinue == "" {
-		return nil, fmt.Errorf("Browser Protocol 设置密码成功但缺少 OTP 跳转地址")
-	}
-	if ctx.cancelled() {
-		return nil, fmt.Errorf("任务已取消")
-	}
-	ctx.log("Browser Protocol: 跟随 OTP 发送导航")
-	if err := page.navigate(urlJoin(openAIAuth, passwordContinue), 45*time.Second); err != nil {
-		ctx.log(fmt.Sprintf("Browser Protocol OTP 页导航状态: %s", truncateText(err.Error(), 120)))
-	}
-	ctx.log("Browser Protocol: 等待邮箱验证码")
-	code, err := ctx.OTP()
-	if err != nil {
-		return nil, err
-	}
-	code = strings.TrimSpace(code)
-	if code == "" {
-		return nil, fmt.Errorf("Browser Protocol 未收到邮箱验证码")
-	}
-	if ctx.cancelled() {
-		return nil, fmt.Errorf("任务已取消")
-	}
-	otpHeaders := map[string]string{"accept": "application/json", "content-type": "application/json"}
-	for k, v := range mustSentinelHeaders(page, "email_otp_validate", ctx) {
-		otpHeaders[k] = v
-	}
-	otpRes := fetchJSON(page, openAIAPIEndpoints["validate_otp"], "POST", map[string]any{"code": code}, otpHeaders)
-	if !otpRes.OK || !isEmptyValue(mapVal(otpRes.Data)["error"]) {
-		return nil, fmt.Errorf("Browser Protocol OTP 校验失败: %s", chatGPTBrowserResponseError(otpRes))
-	}
-	otpContinue := strings.TrimSpace(strVal(mapVal(otpRes.Data)["continue_url"]))
+	otpContinue := strings.TrimSpace(strVal(validation["continue_url"]))
 	if otpContinue == "" {
 		otpContinue = "/about-you"
 	}
@@ -212,9 +219,9 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 			return nil, fmt.Errorf("任务已取消")
 		}
 		ctx.log(fmt.Sprintf("Browser Protocol: 页面内 Fetch 创建账号资料 (%d/3)", attempt))
-		createHeaders := map[string]string{"accept": "application/json", "content-type": "application/json"}
-		for k, v := range mustSentinelHeaders(page, "oauth_create_account", ctx) {
-			createHeaders[k] = v
+		createHeaders, sentinelErr := browserSentinelHeadersForRegister(page, "oauth_create_account", deviceID, ctx)
+		if sentinelErr != nil {
+			return nil, sentinelErr
 		}
 		createRes := fetchJSON(page, openAIAPIEndpoints["create_account"], "POST", map[string]any{
 			"name": name, "birthdate": birthdate,
@@ -273,8 +280,14 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	for k, v := range page.cookieMap() {
 		cookies[k] = v
 	}
-	ctx.log("Browser Protocol 注册完成并已获取 session")
-	return map[string]any{
+	authMode := "password"
+	if resumeViaOTP {
+		authMode = "email_otp_resume"
+		ctx.log("Browser Protocol 注册完成并已获取 session（邮箱验证码恢复模式，未设置登录密码）")
+	} else {
+		ctx.log("Browser Protocol 注册完成并已获取 session")
+	}
+	result := map[string]any{
 		"email":                  email,
 		"password":               password,
 		"account_id":             accountID,
@@ -286,18 +299,125 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		"cookies":                cookies,
 		"profile":                account,
 		"expires_at":             sessionData["expires"],
-		"registration_auth_mode": "password",
+		"registration_auth_mode": authMode,
 		"browser_protocol":       true,
-	}, nil
+	}
+	if resumeViaOTP {
+		result["password_not_set"] = true
+	}
+	return result, nil
 }
 
-func mustSentinelHeaders(page *browserPage, flow string, ctx *registerContext) map[string]string {
-	headers, err := browserSentinelHeaders(page, flow, ctx.log)
+func browserSentinelHeadersForRegister(page *browserPage, flow, deviceID string, ctx *registerContext) (map[string]string, error) {
+	headers := map[string]string{"accept": "application/json", "content-type": "application/json"}
+	sentinel, err := browserSentinelHeaders(page, flow, ctx.log)
 	if err != nil {
-		ctx.log(err.Error())
-		return map[string]string{}
+		ctx.log(fmt.Sprintf("Browser Sentinel token 生成失败，改用纯 Go Sentinel: %s", truncateText(err.Error(), 160)))
+		if dev := strings.TrimSpace(page.cookieValue("oai-did")); dev != "" {
+			deviceID = dev
+		}
+		if deviceID == "" {
+			deviceID = uuidV4()
+		}
+		worker := newChatGPTProtocolRegister(ctx.Proxy, nil, ctx.log, ctx.CancelCheck)
+		sentinel, err = worker.sentinel.buildHeaders(deviceID, flow)
+		if err != nil {
+			return headers, fmt.Errorf("浏览器注册 Sentinel token 生成失败: %s", truncateText(err.Error(), 200))
+		}
 	}
-	return headers
+	for k, v := range sentinel {
+		headers[k] = v
+	}
+	return headers, nil
+}
+
+func browserResendOTP(page *browserPage, ctx *registerContext) error {
+	if ctx.cancelled() {
+		return fmt.Errorf("任务已取消")
+	}
+	lastError := "重新发送邮箱验证码失败"
+	type attempt struct {
+		path string
+		body string
+	}
+	for _, item := range []attempt{
+		{"/api/accounts/email-otp/resend", ""},
+		{"/api/accounts/passwordless/send-otp", "{}"},
+	} {
+		if ctx.cancelled() {
+			return fmt.Errorf("任务已取消")
+		}
+		res := page.fetch(openAIAuth+item.path, "POST", map[string]string{
+			"accept": "application/json", "content-type": "application/json",
+		}, item.body, "follow", 30000)
+		data := mapVal(res.Data)
+		successTrue := true
+		if value, ok := data["success"].(bool); ok && !value {
+			successTrue = false
+		}
+		if (res.Status == 200 || res.Status == 201 || res.Status == 204) && isEmptyValue(data["error"]) && successTrue {
+			ctx.log("邮箱验证码已重新发送")
+			return nil
+		}
+		lastError = chatGPTBrowserResponseError(res)
+		if res.Status == 400 || res.Status == 404 || res.Status == 405 || res.Status == 409 {
+			continue
+		}
+		return fmt.Errorf("重新发送邮箱验证码失败: %s", lastError)
+	}
+	return fmt.Errorf("重新发送邮箱验证码失败: %s", lastError)
+}
+
+func browserWaitAndValidateOTP(page *browserPage, otpPageURL, deviceID string, ctx *registerContext) (map[string]any, error) {
+	lastError := ""
+	for attempt := 1; attempt <= 3; attempt++ {
+		if ctx.cancelled() {
+			return nil, fmt.Errorf("任务已取消")
+		}
+		code, err := ctx.OTP()
+		if err != nil {
+			return nil, err
+		}
+		code = strings.TrimSpace(code)
+		if code == "" {
+			return nil, fmt.Errorf("Browser Protocol 未收到邮箱验证码")
+		}
+		if ctx.cancelled() {
+			return nil, fmt.Errorf("任务已取消")
+		}
+		if otpPageURL != "" && strings.TrimSpace(page.location()) != otpPageURL {
+			if navErr := page.navigate(otpPageURL, 30*time.Second); navErr != nil {
+				ctx.log(fmt.Sprintf("Browser Protocol OTP 页同步导航状态: %s", truncateText(navErr.Error(), 120)))
+			}
+		}
+		otpHeaders, sentinelErr := browserSentinelHeadersForRegister(page, "email_otp_validate", deviceID, ctx)
+		if sentinelErr != nil {
+			return nil, sentinelErr
+		}
+		otpRes := fetchJSON(page, openAIAPIEndpoints["validate_otp"], "POST", map[string]any{"code": code}, otpHeaders)
+		if otpRes.OK && isEmptyValue(mapVal(otpRes.Data)["error"]) {
+			return mapVal(otpRes.Data), nil
+		}
+		lastError = chatGPTBrowserResponseError(otpRes)
+		lowered := strings.ToLower(lastError)
+		retryable := strings.Contains(lowered, "wrong_email_otp_code") ||
+			strings.Contains(lowered, "invalid code") ||
+			strings.Contains(lowered, "incorrect code") ||
+			strings.Contains(lowered, "expired") ||
+			strings.Contains(lowered, "invalid_otp")
+		if !retryable || attempt >= 3 {
+			return nil, fmt.Errorf("Browser Protocol OTP 校验失败: %s", lastError)
+		}
+		ctx.log(fmt.Sprintf("邮箱验证码无效或已过期，重新发送后重试 (%d/3): %s", attempt, truncateText(lastError, 160)))
+		if ctx.RefreshBeforeIDs != nil {
+			ctx.RefreshBeforeIDs()
+		}
+		if retryErr := browserResendOTP(page, ctx); retryErr != nil {
+			return nil, retryErr
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("Browser Protocol OTP 校验失败: %s", lastError)
 }
 
 func chatGPTBrowserResponseError(res browserFetchResult) string {
