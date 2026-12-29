@@ -502,6 +502,7 @@ function getActionOptionLabel(paramKey: string, value: string) {
       manual: '手动填写',
       proxy_service: '使用代理服务',
       follow_platform: '跟随 ChatGPT/Codex',
+      front_proxy: '前置代理（系统设置）',
     },
     login_mode: {
       auto: '自动（优先协议密码+2FA）',
@@ -515,10 +516,12 @@ function getActionOptionLabel(paramKey: string, value: string) {
 // ── 注册弹框 ────────────────────────────────────────────────
 function RegisterModal({
   platformMeta,
+  frontProxyUrl,
   onClose,
   onDone,
 }: {
   platformMeta: any
+  frontProxyUrl: string
   onClose: () => void
   onDone: () => void
 }) {
@@ -665,6 +668,9 @@ function RegisterModal({
     setStarting(true)
     setStartError('')
     try {
+      if (platformProxyMode === 'front_proxy' && !frontProxyUrl.trim()) {
+        throw new Error('已选择前置代理，但系统设置中未配置前置代理，请先到系统设置配置或改选其他代理')
+      }
       const extra: Record<string, any> = {
         identity_provider: selection.identityProvider,
         auto_codex_oauth_after_register: autoCodexOAuth,
@@ -950,6 +956,7 @@ function RegisterModal({
                         <option value="direct">直连</option>
                         <option value="proxy_service">使用代理服务</option>
                         <option value="manual">手动填写</option>
+                        <option value="front_proxy">前置代理（系统设置）</option>
                       </select>
                       {platformProxyMode === 'manual' ? (
                         <input
@@ -960,6 +967,11 @@ function RegisterModal({
                           spellCheck={false}
                           className="control-surface control-surface-compact mt-2 w-full font-mono text-xs"
                         />
+                      ) : null}
+                      {platformProxyMode === 'front_proxy' ? (
+                        <div className="mt-2 text-xs text-[var(--text-muted)]">
+                          使用系统设置中已配置的前置代理；未配置时启动任务会报错。
+                        </div>
                       ) : null}
                     </div>
                     <div className="mt-2 text-xs text-[var(--text-muted)]">
@@ -3161,7 +3173,7 @@ export default function Accounts() {
         }
       }} />}
       {showImport && <ImportModal onClose={() => setShowImport(false)} onDone={() => { setShowImport(false); refresh() }} />}
-      {showRegister && <RegisterModal platformMeta={platformsMap[tab]} onClose={() => setShowRegister(false)} onDone={refresh} />}
+      {showRegister && <RegisterModal platformMeta={platformsMap[tab]} frontProxyUrl={frontProxyUrl} onClose={() => setShowRegister(false)} onDone={refresh} />}
       {showRefreshOptions && (
         <RefreshCreditsOptionsModal
           targetCount={refreshTargetCount}

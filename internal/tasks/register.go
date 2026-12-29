@@ -316,6 +316,12 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 	extra["registration_mail_code_timeout_seconds"] = core.ConfigGet("registration_mail_code_timeout_seconds", "")
 	taskID := logger.TaskID
 	platformProxy, platformProxyMode := registrationPlatformProxy(payload, defaultProxyGetter)
+	if platformProxyMode == proxyModeFront && strings.TrimSpace(providers.FrontProxyURL()) == "" {
+		msg := "已选择前置代理，但系统设置中未配置前置代理"
+		logger.Log(msg, Level("error"))
+		logger.Finish(StatusFailed, msg)
+		return
+	}
 	proxyPolicy := providers.LoadWorkerProxyPolicy()
 	mailboxProxy := ""
 	extra["mailbox_proxy"] = ""

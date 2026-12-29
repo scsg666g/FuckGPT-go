@@ -122,7 +122,7 @@ func actionDescriptor(id, label string, params []map[string]any, sync bool) map[
 
 func chatgptProxyParams() []map[string]any {
 	return []map[string]any{
-		paramSelect("platform_proxy_mode", "ChatGPT/Codex 代理", "direct", "manual", "proxy_service"),
+		paramSelect("platform_proxy_mode", "ChatGPT/Codex 代理", "direct", "manual", "proxy_service", "front_proxy"),
 		paramText("platform_proxy_value", "手动代理 URL"),
 	}
 }
@@ -792,8 +792,10 @@ func toAnySlice(items []string) []any {
 func normalizeProxyMode(value, def string) string {
 	mode := strings.ToLower(strings.TrimSpace(value))
 	switch mode {
-	case "direct", "manual", "proxy_service", "follow_platform":
+	case "direct", "manual", "proxy_service", "follow_platform", "front_proxy":
 		return mode
+	case "front", "前置代理":
+		return "front_proxy"
 	}
 	if def == "" {
 		return "direct"
@@ -881,6 +883,12 @@ func resolveProxyByMode(params map[string]any) (string, string) {
 			return "", ""
 		}
 		return providers.ChainProxyURL(manual), ""
+	case "front_proxy":
+		front := strings.TrimSpace(providers.FrontProxyURL())
+		if front == "" {
+			return "", "已选择前置代理，但系统设置中未配置前置代理"
+		}
+		return providers.ChainProxyURL(front), ""
 	case "proxy_service":
 		proxy, err := getNextProxy()
 		if err != nil {
