@@ -827,45 +827,27 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	resumeViaOTP := false
 	var validation map[string]any
 	otpPageURL := ""
-	// Always try password registration first, matching the main project: with
-	// the browser-context Sentinel runtime a fresh email legitimately passes
-	// through /email-verification?auth_page= before setting the password, so
-	// the URL path alone must not skip password setup. Only when OpenAI returns
-	// invalid_auth_step (email already submitted earlier) switch to OTP resume.
+	// Always try password registration first: a fresh email legitimately passes
+	// through /email-verification?auth_page= before setting the password.
+	// invalid_auth_step / user_exists means the email already has an account
+	// (or was submitted earlier); never turn that into a login-as-new flow.
 	otpPageURL, err = w.preparePasswordRegistration(email, password, authorizeURL)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "invalid_auth_step") {
-			w.log("检测到邮箱已提交过注册，改用邮箱验证码继续完成注册")
-			referer := strings.TrimSpace(authorizeURL)
-			if referer == "" {
-				referer = openAIAuth + "/email-verification"
-			}
-			if resendErr := w.resendOTP(referer); resendErr != nil {
-				w.log("重新发送邮箱验证码失败: " + truncateText(resendErr.Error(), 140))
-				if w.browserPage == nil {
-					return nil, err
-				}
-			}
-			resumeViaOTP = true
-			otpPageURL = referer
-			w.log("等待 Outlook 验证码...")
-			validation, err = w.waitAndValidateOTP(referer)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, err
+		lowerErr := strings.ToLower(err.Error())
+		if strings.Contains(lowerErr, "invalid_auth_step") || strings.Contains(lowerErr, "user_exists") ||
+			strings.Contains(lowerErr, "already exists") || strings.Contains(lowerErr, "already registered") {
+			w.log("检测到已有账号或邮箱已提交过注册，跳过该邮箱")
+			return nil, fmt.Errorf("检测到已有账号或邮箱已提交过注册（%s），无法用于新账号注册，已归档并跳过该邮箱", truncateText(err.Error(), 120))
 		}
-	} else {
-		w.log("ChatGPT 登录密码设置成功，验证码已触发")
-		w.log("等待 Outlook 验证码...")
-		validation, err = w.waitAndValidateOTP(otpPageURL)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
+	}
+	w.log("ChatGPT 登录密码设置成功，验证码已触发")
+	w.log("等待 Outlook 验证码...")
+	validation, err = w.waitAndValidateOTP(otpPageURL)
+	if err != nil {
+		return nil, err
 	}
 	nextPage, nextURLRaw := w.authStepInfo(validation)
 	nextURL := ""
@@ -940,8 +922,7 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 			}
 		}
 		if aboutHost == "chatgpt.com" || strings.HasPrefix(aboutPath, "/api/auth/callback") {
-			w.log("OTP 校验后资料页跳转到 OAuth 回调，跳过创建账号资料")
-			resolvedCallback = aboutFinalURL
+			return nil, fmt.Errorf("检测到已有账号（OTP 校验后资料页直接跳转到 OAuth 回调，未创建新账号资料），已归档并跳过该邮箱")
 		} else if aboutPath != "/about-you" {
 			return nil, fmt.Errorf("ChatGPT 资料页未进入 about-you: %s", firstNonEmptyStr(aboutPath, "@"+aboutHost))
 		} else {
@@ -957,10 +938,9 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 		}
 	case "external_url":
 		if nextURL == "" {
-			return nil, fmt.Errorf("OTP 校验后进入 external_url 但缺少回调地址")
+			return nil, fmt.Errorf("检测到已有账号（OTP 校验后进入已有认证回调但缺少回调地址），已归档并跳过该邮箱")
 		}
-		w.log("OTP 校验后进入已有认证回调分支，跳过创建账号资料")
-		resolvedCallback = nextURL
+		return nil, fmt.Errorf("检测到已有账号（OTP 校验后直接进入已有认证回调分支，未创建新账号资料），已归档并跳过该邮箱")
 	case "challenge":
 		lowerPage := strings.ToLower(pageKind)
 		lowerPath := strings.ToLower(nextPath)
@@ -988,13 +968,7 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 	if err != nil {
 		return nil, err
 	}
-	if resumeViaOTP {
-		result["password_not_set"] = true
-		result["registration_auth_mode"] = "email_otp_resume"
-		w.log("ChatGPT 协议注册完成并已获取 session（邮箱验证码恢复模式，未设置登录密码）")
-	} else {
-		w.log("ChatGPT 协议注册完成并已获取 session")
-	}
+	w.log("ChatGPT 协议注册完成并已获取 session")
 	return result, nil
 }
 

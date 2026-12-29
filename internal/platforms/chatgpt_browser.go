@@ -158,58 +158,49 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	pwRes := fetchJSON(page, openAIAPIEndpoints["register"], "POST", map[string]any{
 		"username": email, "password": password,
 	}, passwordHeaders)
-	resumeViaOTP := false
 	otpPageURL := finalURL
 	var validation map[string]any
 	if !pwRes.OK || !isEmptyValue(mapVal(pwRes.Data)["error"]) {
 		errText := chatGPTBrowserResponseError(pwRes)
 		lowered := strings.ToLower(errText)
-		if strings.Contains(lowered, "already") || strings.Contains(lowered, "exists") || strings.Contains(lowered, "user_exists") {
-			return nil, fmt.Errorf("检测到已有账号: Browser Protocol 设置密码失败: %s", errText)
+		if strings.Contains(lowered, "already") || strings.Contains(lowered, "exists") || strings.Contains(lowered, "user_exists") ||
+			strings.Contains(lowered, "invalid_auth_step") {
+			return nil, fmt.Errorf("检测到已有账号或邮箱已提交过注册: Browser Protocol 设置密码失败: %s", errText)
 		}
-		if !strings.Contains(lowered, "invalid_auth_step") {
-			return nil, fmt.Errorf("Browser Protocol 设置密码失败: %s", errText)
-		}
-		// The address may have submitted a password/OTP in an earlier run.
-		// Mirror the protocol flow: resume this auth session with an email OTP
-		// instead of failing and sending the mailbox back to pending_review.
-		ctx.log("检测到邮箱已提交过注册，改用邮箱验证码继续完成注册")
-		resumeViaOTP = true
-		if resendErr := browserResendOTP(page, ctx); resendErr != nil {
-			ctx.log("重新发送邮箱验证码失败: " + truncateText(resendErr.Error(), 140))
-		}
-		otpPageURL = finalURL
-		ctx.log("等待 Outlook 验证码...")
-		validation, err = browserWaitAndValidateOTP(page, otpPageURL, deviceID, ctx)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		passwordContinue := strings.TrimSpace(strVal(mapVal(pwRes.Data)["continue_url"]))
-		if passwordContinue == "" {
-			return nil, fmt.Errorf("Browser Protocol 设置密码成功但缺少 OTP 跳转地址")
-		}
-		if ctx.cancelled() {
-			return nil, fmt.Errorf("任务已取消")
-		}
-		ctx.log("ChatGPT 登录密码设置成功，验证码已触发")
-		ctx.log("Browser Protocol: 跟随 OTP 发送导航")
-		otpPageURL = urlJoin(openAIAuth, passwordContinue)
-		if err := page.navigate(otpPageURL, 45*time.Second); err != nil {
-			ctx.log(fmt.Sprintf("Browser Protocol OTP 页导航状态: %s", truncateText(err.Error(), 120)))
-		}
-		ctx.log("Browser Protocol: 等待邮箱验证码")
-		validation, err = browserWaitAndValidateOTP(page, otpPageURL, deviceID, ctx)
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("Browser Protocol 设置密码失败: %s", errText)
+	}
+	passwordContinue := strings.TrimSpace(strVal(mapVal(pwRes.Data)["continue_url"]))
+	if passwordContinue == "" {
+		return nil, fmt.Errorf("Browser Protocol 设置密码成功但缺少 OTP 跳转地址")
+	}
+	if ctx.cancelled() {
+		return nil, fmt.Errorf("任务已取消")
+	}
+	ctx.log("ChatGPT 登录密码设置成功，验证码已触发")
+	ctx.log("Browser Protocol: 跟随 OTP 发送导航")
+	otpPageURL = urlJoin(openAIAuth, passwordContinue)
+	if err := page.navigate(otpPageURL, 45*time.Second); err != nil {
+		ctx.log(fmt.Sprintf("Browser Protocol OTP 页导航状态: %s", truncateText(err.Error(), 120)))
+	}
+	ctx.log("Browser Protocol: 等待邮箱验证码")
+	validation, err = browserWaitAndValidateOTP(page, otpPageURL, deviceID, ctx)
+	if err != nil {
+		return nil, err
 	}
 	otpContinue := strings.TrimSpace(strVal(validation["continue_url"]))
 	if otpContinue == "" {
 		otpContinue = "/about-you"
 	}
+	lowerContinue := strings.ToLower(otpContinue)
+	if strings.Contains(lowerContinue, "chatgpt.com") || strings.Contains(lowerContinue, "/api/auth/callback") {
+		return nil, fmt.Errorf("检测到已有账号（OTP 校验后直接进入已有认证回调，未创建新账号资料），已归档并跳过该邮箱")
+	}
 	if err := page.navigate(urlJoin(openAIAuth, otpContinue), 45*time.Second); err != nil {
 		ctx.log(fmt.Sprintf("Browser Protocol about-you 导航状态: %s", truncateText(err.Error(), 120)))
+	}
+	afterOTPURL := strings.ToLower(page.location())
+	if strings.Contains(afterOTPURL, "chatgpt.com") || strings.Contains(afterOTPURL, "/api/auth/callback") {
+		return nil, fmt.Errorf("检测到已有账号（OTP 校验后资料页跳转到 OAuth 回调，未创建新账号资料），已归档并跳过该邮箱")
 	}
 	name, birthdate := chatGPTRandomProfile()
 	var created map[string]any
@@ -238,6 +229,11 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		time.Sleep(2 * time.Second)
 	}
 	if created == nil {
+		lowerErr := strings.ToLower(lastError)
+		if strings.Contains(lowerErr, "invalid_auth_step") || strings.Contains(lowerErr, "already") ||
+			strings.Contains(lowerErr, "exists") || strings.Contains(lowerErr, "user_exists") {
+			return nil, fmt.Errorf("检测到已有账号: Browser Protocol 创建账号资料失败: %s", lastError)
+		}
 		return nil, fmt.Errorf("Browser Protocol 创建账号资料失败: %s", lastError)
 	}
 	callbackURL := strings.TrimSpace(strVal(created["continue_url"]))
@@ -281,12 +277,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		cookies[k] = v
 	}
 	authMode := "password"
-	if resumeViaOTP {
-		authMode = "email_otp_resume"
-		ctx.log("Browser Protocol 注册完成并已获取 session（邮箱验证码恢复模式，未设置登录密码）")
-	} else {
-		ctx.log("Browser Protocol 注册完成并已获取 session")
-	}
+	ctx.log("Browser Protocol 注册完成并已获取 session")
 	result := map[string]any{
 		"email":                  email,
 		"password":               password,
@@ -301,9 +292,6 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		"expires_at":             sessionData["expires"],
 		"registration_auth_mode": authMode,
 		"browser_protocol":       true,
-	}
-	if resumeViaOTP {
-		result["password_not_set"] = true
 	}
 	return result, nil
 }

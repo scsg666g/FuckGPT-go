@@ -376,6 +376,18 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 		// workers that retry the same now-archived address and burn proxies.
 		maxFailedWorkers = 1
 	}
+	// Manual tasks with a pool select exactly `count` mailboxes: one mailbox per
+	// worker slot, no replacement workers and no switching to another mailbox
+	// after a normal failure. Existing-account mailboxes are archived and skipped
+	// so a stale/reused pool address can never be recorded as a new registration.
+	strictEmailSlots := !autoSingleAttempt &&
+		identityProvider == "mailbox" &&
+		fixedMailboxAddressID == "" &&
+		strings.TrimSpace(email) == "" &&
+		strings.TrimSpace(core.Str(extra["api_mailbox_selected_email"])) == ""
+	if strictEmailSlots {
+		logger.Log(fmt.Sprintf("邮箱严格绑定模式: 目标 %d 个邮箱，每个邮箱仅注册 1 次；检测到已注册过 ChatGPT 的邮箱会自动归档并切换到下一个邮箱，其他失败不会切换其他邮箱重试", count))
+	}
 	autoReleaseRetryLimit := retryLimit
 	autoFailureCooldown := 0
 	if autoSingleAttempt {
@@ -580,6 +592,8 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 			maxTransientRetries = 1
 		}
 		var account *registerAccountData
+		var strictMailboxAccount providers.MailboxAccount
+		strictMailboxSelected := false
 		postCodexOAuth := map[string]any{}
 		autoCodexOAuthEnabled := truthyToken(core.Str(extra["auto_codex_oauth_after_register"]))
 		poolWaitReason := ""
@@ -703,6 +717,10 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 						var beforeMu sync.RWMutex
 						if fixedMailboxAddressID != "" {
 							mailAcct = fixedMailboxAccount
+						} else if strictEmailSlots && strictMailboxSelected {
+							// Keep the same mailbox for same-slot proxy/network
+							// retries instead of asking the pool for another one.
+							mailAcct = strictMailboxAccount
 						} else {
 							mailboxAllocationMu.Lock()
 							acct, getErr := sharedMailbox.GetEmail()
@@ -711,6 +729,10 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 								return nil, getErr
 							}
 							mailAcct = acct
+							if strictEmailSlots {
+								strictMailboxAccount = acct
+								strictMailboxSelected = true
+							}
 							mailboxAllocationMu.Unlock()
 						}
 						if fixedMailboxAddressID == "" && requestedEmail == "" && strings.TrimSpace(mailAcct.Email) == "" {
@@ -949,7 +971,8 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 				roundInvalidAuthStep = strings.Contains(strings.ToLower(roundFailure), "invalid_auth_step") || strings.Contains(strings.ToLower(roundFailure), "获取 chatgpt session 失败")
 				retryableNetwork := platformProxyMode == proxyModeProxyService && proxyAttempt < attempts &&
 					(isRetryableNetworkError(regErr) || transientMailbox)
-				roundCountFailure = !(retryableNetwork || transientMailbox)
+				retryableRelease := retryableNetwork || (transientMailbox && !strictEmailSlots)
+				roundCountFailure = !retryableRelease
 				roundCancelled := wl.IsCancelRequested() || strings.Contains(roundFailure, "任务已取消")
 				if roundCancelled {
 					roundCountFailure = false
@@ -975,7 +998,7 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 					case codeTimeoutReason != "":
 						releaseAllocationWithOptions(roundAllocationID, mailboxes.AllocationCodeTimeout, codeTimeoutReason, intValuePtr(1), intValuePtr(0), nil)
 						roundInvalidAuthStep = true
-					case retryableNetwork || transientMailbox:
+					case retryableRelease:
 						reason := roundFailure
 						if reason == "" {
 							if retryableNetwork {
@@ -1064,6 +1087,9 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 				case roundAccountCreationFailed:
 					suffix = "，连续失败 2 次后自动归档并切换下一个邮箱后继续"
 				}
+				if strictEmailSlots {
+					suffix = "，严格邮箱模式下不再切换其他邮箱重试"
+				}
 				msg := fmt.Sprintf("邮箱 %s 本次失败（原因: %s）", mailboxLabel, reasonText)
 				if failureHint != "" {
 					msg += "；" + failureHint
@@ -1080,6 +1106,20 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 					msg += "；" + hint
 				}
 				wl.Log(msg, Level("warning"))
+			}
+			if strictEmailSlots {
+				if roundExisting {
+					// MarkExistingAccount archived this mailbox; clear the strict-slot cache
+					// so the next loop picks a fresh mailbox from the pool.
+					strictMailboxSelected = false
+					strictMailboxAccount = providers.MailboxAccount{}
+					continue
+				}
+				reason := strings.TrimSpace(failureReason)
+				if reason == "" {
+					reason = "注册未成功"
+				}
+				return workerError(errors.New(reason))
 			}
 			if releasedAllocation == "" && !roundExisting {
 				reasonText := firstNonEmptyStr(failureReason, "未知错误")
@@ -1328,6 +1368,11 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 	var stopScheduling bool
 	nextIndex := 0
 	canDispatch := func() bool {
+		if strictEmailSlots {
+			// Launch exactly `count` workers (one mailbox each), never a
+			// replacement worker after a failure.
+			return nextIndex < count && len(pending) < concurrency && !logger.IsCancelRequested()
+		}
 		return success+len(pending) < count && len(pending) < concurrency && failedWorkers < maxFailedWorkers && !logger.IsCancelRequested()
 	}
 	launch := func(idx int) {
@@ -1344,7 +1389,7 @@ func executeRegisterTask(payload map[string]any, logger *TaskLogger) {
 			if stopScheduling {
 				return
 			}
-			if checkMailbox && failedWorkers > 0 && !replacementMailboxAvailable() {
+			if checkMailbox && !strictEmailSlots && failedWorkers > 0 && !replacementMailboxAvailable() {
 				return
 			}
 			idx := nextIndex
