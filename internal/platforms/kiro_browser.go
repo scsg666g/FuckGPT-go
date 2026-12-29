@@ -43,28 +43,15 @@ func kiroClickSubmit(page *browserPage) bool {
 }
 
 func kiroFillByNameFallback(page *browserPage, name string) bool {
-	nameJSON, _ := json.Marshal(name)
-	expr := fmt.Sprintf(`(() => {
-  const name = %s;
+	finder := `(() => {
   const inputs = document.querySelectorAll('input[type="text"], input:not([type])');
   for (const inp of inputs) {
-    const r = inp.getBoundingClientRect();
-    if (!(r.width > 0 && r.height > 0)) continue;
     const ph = inp.placeholder || '';
-    if (ph.includes('Maria') || inp.closest('[class*="name"]') || inp.closest('[class*="Name"]')) {
-      inp.focus();
-      const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(inp), 'value');
-      if (desc && desc.set) { desc.set.call(inp, name); } else { inp.value = name; }
-      inp.dispatchEvent(new Event('input', {bubbles: true}));
-      inp.dispatchEvent(new Event('change', {bubbles: true}));
-      return true;
-    }
+    if (ph.includes('Maria') || inp.closest('[class*="name"]') || inp.closest('[class*="Name"]')) return inp;
   }
-  return false;
-})()`, string(nameJSON))
-	var ok bool
-	_ = page.evalValue(expr, &ok)
-	return ok
+  return null;
+})()`
+	return page.fillFirstMatching(finder, name)
 }
 
 func kiroRandomName() string {
@@ -75,6 +62,9 @@ func kiroRandomName() string {
 
 func kiroAggressiveClickByText(page *browserPage, texts ...string) bool {
 	if page.clickText(texts) {
+		return true
+	}
+	if page.clickTextNode(texts) {
 		return true
 	}
 	textsJSON, _ := json.Marshal(texts)
@@ -131,14 +121,19 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 		password = generateKiroPassword()
 	}
 	name := ctx.extraString("name", kiroRandomName())
+	cancelCheck := func() bool { return ctx.cancelled() }
+	delay := func(kind humanDelayKind) { browserActionDelay(ctx, kind) }
+	short := func(minMS, maxMS int) { humanShortPause(minMS, maxMS, cancelCheck) }
 	var result map[string]any
-	err := withBrowser(ctx.Proxy, headless, userDataDir, cdpURL, kiroUA()["user-agent"], func(bctx context.Context) error {
-		page := &browserPage{ctx: bctx}
+	err := withBrowserProfile(ctx.Proxy, headless, userDataDir, cdpURL, browserProfileForContext(ctx, kiroUA()["user-agent"]), func(bctx context.Context) error {
+		page := &browserPage{ctx: bctx, humanBaseline: ctx.humanPace()}
+		delay(humanDelayNavigate)
 		ctx.log("打开 Kiro 登录页")
 		if err := page.navigate(kiroAppURL+"/signin", 45*time.Second); err != nil {
 			return fmt.Errorf("Kiro 登录页打开失败: %v", err)
 		}
-		time.Sleep(2 * time.Second)
+		page.humanWarmUp(cancelCheck)
+		delay(humanDelayRead)
 		if !kiroAggressiveClickByText(page, "AWS Builder ID", "Builder ID", "Sign in with AWS Builder ID") {
 			// Try generic button containing Builder ID
 			kiroAggressiveClickByText(page, "Builder ID")
@@ -154,7 +149,7 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 			if ctx.cancelled() {
 				return fmt.Errorf("任务已取消")
 			}
-			time.Sleep(time.Second)
+			short(550, 1100)
 		}
 		if !entered {
 			return fmt.Errorf("Kiro 未跳转到 AWS Builder ID 登录页: %s", page.location())
@@ -187,7 +182,7 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 					break
 				}
 				// If still signin page before starting, wait
-				time.Sleep(500 * time.Millisecond)
+				short(260, 600)
 				continue
 			}
 			hashPart := ""
@@ -234,7 +229,7 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 				}
 			}
 			if step == "" || handled[step] {
-				time.Sleep(500 * time.Millisecond)
+				short(260, 600)
 				continue
 			}
 			switch step {
@@ -244,14 +239,14 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 					return fmt.Errorf("AWS enter-email 步骤重试超 5 次仍无法前进 — 邮箱域名可能被 AWS 拒绝 (url=%s)", currentURL)
 				}
 				ctx.log(fmt.Sprintf("AWS 步骤: 确认邮箱 + 填写姓名 (第%d次)", enterEmailRetries))
-				time.Sleep(1500 * time.Millisecond)
+				delay(humanDelayRead)
 				// Fill email only if empty
 				currentVal := ""
 				_ = page.evalValue(fmt.Sprintf(`(() => { const el = document.querySelector(%q); return el ? (el.value || '') : ''; })()`, emailSelectors[0]), &currentVal)
 				if strings.TrimSpace(currentVal) == "" {
 					page.fillFirst(emailSelectors, email)
 				}
-				time.Sleep(300 * time.Millisecond)
+				short(140, 360)
 				filledName := false
 				nameDeadline := time.Now().Add(15 * time.Second)
 				for time.Now().Before(nameDeadline) && !filledName {
@@ -268,16 +263,16 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 						}
 					}
 					if !filledName {
-						time.Sleep(400 * time.Millisecond)
+						short(180, 460)
 					}
 				}
-				time.Sleep(500 * time.Millisecond)
+				delay(humanDelaySubmit)
 				kiroClickSubmit(page)
 				handled["enter-email"] = true
 				startWait := time.Now()
 				changed := false
 				for time.Since(startWait) < 12*time.Second {
-					time.Sleep(500 * time.Millisecond)
+					short(280, 650)
 					newURL := page.location()
 					newHash := ""
 					if idx := strings.Index(newURL, "#"); idx >= 0 {
@@ -295,7 +290,7 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 				}
 			case "enter-name":
 				ctx.log("AWS 步骤: 填写姓名")
-				time.Sleep(1500 * time.Millisecond)
+				delay(humanDelayRead)
 				filled := false
 				nameDeadline := time.Now().Add(15 * time.Second)
 				for time.Now().Before(nameDeadline) && !filled {
@@ -309,14 +304,15 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 						filled = kiroFillByNameFallback(page, name)
 					}
 					if !filled {
-						time.Sleep(400 * time.Millisecond)
+						short(180, 460)
 					}
 				}
+				delay(humanDelaySubmit)
 				kiroClickSubmit(page)
 				handled["enter-name"] = true
 			case "verify-email":
 				ctx.log("AWS 步骤: 填写验证码")
-				time.Sleep(1000 * time.Millisecond)
+				delay(humanDelayOTP)
 				ctx.log("等待验证码...")
 				code, err := ctx.OTP()
 				if err != nil {
@@ -326,21 +322,21 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 				if code == "" {
 					return fmt.Errorf("未获取到验证码")
 				}
-				if !page.fillFirst(otpSelectors, code) {
+				if !page.fillOTP(otpSelectors, code) {
 					_ = page.evalValue(kiroFillOtpJS(code), nil)
 				}
-				time.Sleep(500 * time.Millisecond)
+				delay(humanDelaySubmit)
 				kiroClickSubmit(page)
 				handled["verify-email"] = true
 			case "create-password":
 				ctx.log("AWS 步骤: 设置密码")
-				time.Sleep(1000 * time.Millisecond)
+				delay(humanDelayRead)
 				page.fillFirst(pwdSelectors, password)
-				time.Sleep(500 * time.Millisecond)
+				delay(humanDelaySubmit)
 				kiroClickSubmit(page)
 				handled["create-password"] = true
 			}
-			time.Sleep(700 * time.Millisecond)
+			short(350, 850)
 		}
 		tokens := kiroLocalStorage(page)
 		access := ""
@@ -362,7 +358,7 @@ func kiroBrowserRegister(ctx *registerContext) (map[string]any, error) {
 			// Wait a little longer if we returned to kiro.dev with tokens pending.
 			dl := time.Now().Add(30 * time.Second)
 			for time.Now().Before(dl) && access == "" {
-				time.Sleep(2 * time.Second)
+				short(1100, 2300)
 				tokens = kiroLocalStorage(page)
 				for k, v := range tokens {
 					kl := strings.ToLower(k)
@@ -468,13 +464,18 @@ func kiroOAuthBrowserRegister(ctx *registerContext) (map[string]any, error) {
 	if redirectURL == "" {
 		return nil, fmt.Errorf("Kiro InitiateLogin 失败")
 	}
+	cancelCheck := func() bool { return ctx.cancelled() }
+	delay := func(kind humanDelayKind) { browserActionDelay(ctx, kind) }
+	short := func(minMS, maxMS int) { humanShortPause(minMS, maxMS, cancelCheck) }
 	var result map[string]any
-	err := withBrowser(ctx.Proxy, headless, userDataDir, cdpURL, kiroUA()["user-agent"], func(bctx context.Context) error {
-		page := &browserPage{ctx: bctx}
+	err := withBrowserProfile(ctx.Proxy, headless, userDataDir, cdpURL, browserProfileForContext(ctx, kiroUA()["user-agent"]), func(bctx context.Context) error {
+		page := &browserPage{ctx: bctx, humanBaseline: ctx.humanPace()}
+		delay(humanDelayNavigate)
 		if err := page.navigate(redirectURL, 45*time.Second); err != nil {
 			return fmt.Errorf("Kiro OAuth 打开登录页失败: %v", err)
 		}
-		time.Sleep(2 * time.Second)
+		page.humanWarmUp(cancelCheck)
+		delay(humanDelayRead)
 		if oauthProvider != "" {
 			labels := map[string][]string{
 				"google":    {"Continue with Google", "Google", "Sign in with Google"},
@@ -505,7 +506,7 @@ func kiroOAuthBrowserRegister(ctx *registerContext) (map[string]any, error) {
 				callbackURL = current
 				break
 			}
-			time.Sleep(time.Second)
+			short(650, 1450)
 		}
 		if callbackURL == "" {
 			return fmt.Errorf("Kiro 浏览器登录未在 %d 秒内完成", timeout)

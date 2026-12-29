@@ -27,7 +27,8 @@ func paceChatGPTOtpTrigger(cancelCheck func() bool) error {
 	chatGPTOtpTriggerMu.Lock()
 	defer chatGPTOtpTriggerMu.Unlock()
 	if !chatGPTOtpLastTriggerAt.IsZero() {
-		wait := chatGPTOtpTriggerMinInterval - time.Since(chatGPTOtpLastTriggerAt)
+		minInterval := chatGPTOtpTriggerMinInterval + time.Duration(randIntRange(0, 700))*time.Millisecond
+		wait := minInterval - time.Since(chatGPTOtpLastTriggerAt)
 		for wait > 0 {
 			if cancelCheck != nil && cancelCheck() {
 				return fmt.Errorf("任务已取消")
@@ -266,6 +267,7 @@ const chatGPTProtocolUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 
 type chatGPTProtocolRegister struct {
 	proxy            string
+	email            string
 	otpCallback      func() (string, error)
 	logFn            func(string)
 	cancelCheck      func() bool
@@ -282,6 +284,7 @@ type chatGPTProtocolRegister struct {
 	// immediately instead of paying another SDK wait timeout, and skip page
 	// synchronization that would only fail with the same broken browser tab.
 	browserSentinelDisabled bool
+	humanBaseline           float64
 }
 
 func newChatGPTProtocolRegister(proxy string, otpCallback func() (string, error), logFn func(string), cancelCheck func() bool) *chatGPTProtocolRegister {
@@ -294,13 +297,14 @@ func newChatGPTProtocolRegister(proxy string, otpCallback func() (string, error)
 	client := newHTTPClient(proxy, 60*time.Second, false)
 	client.ua = chatGPTProtocolUA
 	worker := &chatGPTProtocolRegister{
-		proxy:       strings.TrimSpace(proxy),
-		otpCallback: otpCallback,
-		logFn:       logFn,
-		cancelCheck: cancelCheck,
-		session:     client,
-		userAgent:   chatGPTProtocolUA,
-		deviceID:    uuidV4(),
+		proxy:         strings.TrimSpace(proxy),
+		otpCallback:   otpCallback,
+		logFn:         logFn,
+		cancelCheck:   cancelCheck,
+		session:       client,
+		userAgent:     chatGPTProtocolUA,
+		deviceID:      uuidV4(),
+		humanBaseline: newHumanBaseline(),
 	}
 	worker.sentinel = newOpenAISentinelClient(client, worker.userAgent, worker.proxy, logFn)
 	return worker
@@ -320,7 +324,7 @@ func (w *chatGPTProtocolRegister) isCancelled() bool {
 }
 
 func (w *chatGPTProtocolRegister) stepDelay() error {
-	registrationStepDelay(w.isCancelled)
+	humanActionSleep(humanDelayStep, w.humanPace(), w.isCancelled)
 	return w.checkCancelled()
 }
 
@@ -836,6 +840,7 @@ func (w *chatGPTProtocolRegister) sessionResult(email, password string) (map[str
 }
 
 func (w *chatGPTProtocolRegister) run(email, password string) (map[string]any, error) {
+	w.email = strings.TrimSpace(email)
 	return w.runWithOptionalBrowser(func() (map[string]any, error) {
 		return w.runInner(email, password)
 	})
@@ -1649,7 +1654,7 @@ func (w *chatGPTProtocolRegister) resetPasswordExisting(email, newPassword, totp
 		// code triggered by the browser page); re-read the latest code from the
 		// mailbox before giving up.
 		w.log(fmt.Sprintf("重置密码验证码校验失败，重新获取最新验证码重试 (%d/3): %s", attempt+1, truncateText(validateErr.Error(), 140)))
-		time.Sleep(1500 * time.Millisecond)
+		humanActionSleep(humanDelayRetry, w.humanPace(), w.isCancelled)
 		nextCode, cbErr := otpCallback()
 		if cbErr != nil {
 			return nil, cbErr
@@ -2159,6 +2164,7 @@ func ChatGPTLoginExisting(opt ProtocolLoginOptions) (map[string]any, error) {
 		return nil, fmt.Errorf("既没有可用密码，也没有绑定可收验证码的邮箱")
 	}
 	worker := newChatGPTProtocolRegister(opt.Proxy, opt.OTPCallback, opt.Log, opt.CancelCheck)
+	worker.email = strings.TrimSpace(opt.Email)
 	worker.enable2FA = opt.Enable2FA
 	opts := protocolLoginOptions{
 		Email: opt.Email, Password: opt.Password, TOTPSecret: opt.TOTPSecret,
@@ -2183,6 +2189,7 @@ type ChatGPTPasswordChangeOptions struct {
 // ChatGPTResetPasswordExisting ports ChatGPTProtocolLogin.reset_password_existing.
 func ChatGPTResetPasswordExisting(opt ChatGPTPasswordChangeOptions) (map[string]any, error) {
 	worker := newChatGPTProtocolRegister(opt.Proxy, opt.OTPCallback, opt.Log, opt.CancelCheck)
+	worker.email = strings.TrimSpace(opt.Email)
 	return worker.runWithOptionalBrowser(func() (map[string]any, error) {
 		return worker.resetPasswordExisting(opt.Email, opt.NewPassword, opt.TOTPSecret, opt.OTPCallback)
 	})
@@ -2191,6 +2198,7 @@ func ChatGPTResetPasswordExisting(opt ChatGPTPasswordChangeOptions) (map[string]
 // ChatGPTAddPasswordExisting ports ChatGPTProtocolLogin.add_password_existing.
 func ChatGPTAddPasswordExisting(opt ChatGPTPasswordChangeOptions) (map[string]any, error) {
 	worker := newChatGPTProtocolRegister(opt.Proxy, opt.OTPCallback, opt.Log, opt.CancelCheck)
+	worker.email = strings.TrimSpace(opt.Email)
 	return worker.runWithOptionalBrowser(func() (map[string]any, error) {
 		return worker.addPasswordExisting(opt.Email, opt.NewPassword, opt.TOTPSecret, opt.OTPCallback)
 	})

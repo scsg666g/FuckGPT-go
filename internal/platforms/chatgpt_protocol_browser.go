@@ -104,7 +104,7 @@ func (w *chatGPTProtocolRegister) waitLeaveAuthorize(timeout time.Duration) (str
 		if current != "" && !strings.Contains(current, "/oauth/authorize") && w.chatGPTAuthorizeURLReady(current) {
 			return current, "ready"
 		}
-		time.Sleep(500 * time.Millisecond)
+		humanShortPause(180, 450, w.isCancelled)
 	}
 	current := w.browserPage.location()
 	if w.isCloudflareChallengePage() {
@@ -167,36 +167,63 @@ func (w *chatGPTProtocolRegister) browserAuthorizeAndWait(authorizeURL string) (
 	return "", fmt.Errorf("OpenAI 授权页 Cloudflare 验证超时（授权会话未建立，未提交密码/验证码）")
 }
 
-func (w *chatGPTProtocolRegister) browserInitializeSignup(email string) (string, error) {
+// browserBootstrapChatGPTOrigin opens a tiny same-origin document instead of
+// the full chatgpt.com app, then obtains the CSRF token. If Cloudflare blocks
+// the lightweight path it falls back to the homepage once.
+func (w *chatGPTProtocolRegister) browserBootstrapChatGPTOrigin() (string, error) {
 	page := w.browserPage
-	w.log("使用浏览器上下文初始化注册授权会话...")
-	for _, domain := range []string{"chatgpt.com", ".chatgpt.com", "openai.com", "auth.openai.com", ".auth.openai.com"} {
-		page.setCookie("oai-did", w.deviceID, domain, "/", true)
+	w.syncSessionToBrowser()
+	humanActionSleep(humanDelayNavigate, w.humanPace(), w.isCancelled)
+	if err := page.navigate(chatGPTApp+"/robots.txt", 30*time.Second); err != nil {
+		w.log(fmt.Sprintf("协议浏览器轻量入口导航状态: %s", truncateText(err.Error(), 120)))
 	}
-	if err := w.stepDelay(); err != nil {
-		return "", err
+	page.humanWarmUp(w.isCancelled)
+	if cookieDevice := strings.TrimSpace(page.cookieValueForURL("oai-did", chatGPTApp+"/")); cookieDevice != "" {
+		w.deviceID = cookieDevice
+	} else if strings.TrimSpace(w.deviceID) != "" {
+		page.setCookie("oai-did", w.deviceID, ".chatgpt.com", "/", true)
 	}
-	csrfToken := ""
-	_ = page.navigate(chatGPTApp+"/api/auth/csrf", 30*time.Second)
-	if body := page.bodyText(); strings.HasPrefix(body, "{") {
-		csrfToken = strings.TrimSpace(strVal(jsonObjectFromString(body)["csrfToken"]))
-	}
-	if csrfToken == "" {
-		if err := w.stepDelay(); err != nil {
-			return "", err
-		}
+	humanActionSleep(humanDelayRead, w.humanPace(), w.isCancelled)
+	fetchCSRF := func() string {
 		csrf := page.fetch(chatGPTApp+"/api/auth/csrf", "GET", map[string]string{
-			"accept": "application/json", "referer": chatGPTApp + "/",
+			"accept": "application/json",
 		}, "", "follow", 30000)
-		csrfToken = strings.TrimSpace(strVal(mapVal(csrf.Data)["csrfToken"]))
-		if csrfToken == "" {
-			csrfToken = strings.TrimSpace(strVal(jsonObjectFromString(csrf.Text)["csrfToken"]))
+		token := strings.TrimSpace(strVal(mapVal(csrf.Data)["csrfToken"]))
+		if token == "" {
+			token = strings.TrimSpace(strVal(jsonObjectFromString(csrf.Text)["csrfToken"]))
 		}
+		return token
+	}
+	csrfToken := fetchCSRF()
+	if csrfToken == "" {
+		w.log("轻量入口未获取 CSRF token，回退 ChatGPT 首页初始化会话...")
+		humanActionSleep(humanDelayRetry, w.humanPace(), w.isCancelled)
+		if err := page.navigate(chatGPTApp+"/", 45*time.Second); err != nil {
+			w.log(fmt.Sprintf("协议浏览器首页导航状态: %s", truncateText(err.Error(), 120)))
+		}
+		page.humanWarmUp(w.isCancelled)
+		if cookieDevice := strings.TrimSpace(page.cookieValueForURL("oai-did", chatGPTApp+"/")); cookieDevice != "" {
+			w.deviceID = cookieDevice
+		} else if strings.TrimSpace(w.deviceID) != "" {
+			page.setCookie("oai-did", w.deviceID, ".chatgpt.com", "/", true)
+		}
+		humanActionSleep(humanDelayRead, w.humanPace(), w.isCancelled)
+		csrfToken = fetchCSRF()
 	}
 	if csrfToken == "" {
 		return "", fmt.Errorf("连续 3 次获取 CSRF token 失败（未提交密码/验证码）")
 	}
 	w.log("已获取 CSRF token")
+	return csrfToken, nil
+}
+
+func (w *chatGPTProtocolRegister) browserInitializeSignup(email string) (string, error) {
+	page := w.browserPage
+	w.log("使用浏览器上下文初始化注册授权会话...")
+	csrfToken, err := w.browserBootstrapChatGPTOrigin()
+	if err != nil {
+		return "", err
+	}
 	w.log(fmt.Sprintf("提交邮箱: %s", email))
 	query := url.Values{}
 	query.Set("prompt", "login")
@@ -208,11 +235,10 @@ func (w *chatGPTProtocolRegister) browserInitializeSignup(email string) (string,
 	form.Set("callbackUrl", chatGPTApp+"/")
 	form.Set("csrfToken", csrfToken)
 	form.Set("json", "true")
-	if err := w.stepDelay(); err != nil {
-		return "", err
-	}
+	page.humanIdleGesture(w.isCancelled)
+	humanActionSleep(humanDelaySubmit, w.humanPace(), w.isCancelled)
 	signin := page.fetch(chatGPTApp+"/api/auth/signin/openai?"+query.Encode(), "POST", map[string]string{
-		"accept": "application/json", "referer": chatGPTApp + "/", "origin": chatGPTApp,
+		"accept":       "application/json",
 		"content-type": "application/x-www-form-urlencoded",
 	}, form.Encode(), "follow", 30000)
 	authorizeURL := strings.TrimSpace(strVal(mapVal(signin.Data)["url"]))
@@ -233,26 +259,9 @@ func (w *chatGPTProtocolRegister) browserInitializeSignup(email string) (string,
 
 func (w *chatGPTProtocolRegister) browserBootstrapLoginSession(email string) (string, error) {
 	page := w.browserPage
-	for _, domain := range []string{"chatgpt.com", ".chatgpt.com", "openai.com", ".openai.com", "auth.openai.com", ".auth.openai.com"} {
-		page.setCookie("oai-did", w.deviceID, domain, "/", true)
-	}
-	w.syncSessionToBrowser()
-	csrfToken := ""
-	_ = page.navigate(chatGPTApp+"/api/auth/csrf", 30*time.Second)
-	if body := page.bodyText(); strings.HasPrefix(body, "{") {
-		csrfToken = strings.TrimSpace(strVal(jsonObjectFromString(body)["csrfToken"]))
-	}
-	if csrfToken == "" {
-		csrf := page.fetch(chatGPTApp+"/api/auth/csrf", "GET", map[string]string{
-			"accept": "application/json", "referer": chatGPTApp + "/",
-		}, "", "follow", 10000)
-		csrfToken = strings.TrimSpace(strVal(mapVal(csrf.Data)["csrfToken"]))
-		if csrfToken == "" {
-			csrfToken = strings.TrimSpace(strVal(jsonObjectFromString(csrf.Text)["csrfToken"]))
-		}
-	}
-	if csrfToken == "" {
-		return "", fmt.Errorf("登录初始化失败: 未获取到 CSRF token")
+	csrfToken, err := w.browserBootstrapChatGPTOrigin()
+	if err != nil {
+		return "", fmt.Errorf("登录初始化失败: %w", err)
 	}
 	query := url.Values{}
 	query.Set("prompt", "login")
@@ -263,8 +272,10 @@ func (w *chatGPTProtocolRegister) browserBootstrapLoginSession(email string) (st
 	form.Set("callbackUrl", chatGPTApp+"/")
 	form.Set("csrfToken", csrfToken)
 	form.Set("json", "true")
+	page.humanIdleGesture(w.isCancelled)
+	humanActionSleep(humanDelaySubmit, w.humanPace(), w.isCancelled)
 	resp := page.fetch(chatGPTApp+"/api/auth/signin/openai?"+query.Encode(), "POST", map[string]string{
-		"accept": "application/json", "referer": chatGPTApp + "/", "origin": chatGPTApp,
+		"accept":       "application/json",
 		"content-type": "application/x-www-form-urlencoded",
 	}, form.Encode(), "follow", 30000)
 	authorizeURL := strings.TrimSpace(strVal(mapVal(resp.Data)["url"]))
@@ -285,33 +296,58 @@ func (w *chatGPTProtocolRegister) browserBootstrapLoginSession(email string) (st
 }
 
 // sentinelHeaders returns Sentinel headers using the browser SDK when a
-// browser page is attached, otherwise the pure-Go legacy generator.
+// browser page is attached, otherwise the pure-Go legacy generator. A browser
+// Sentinel failure is retried and is not silently downgraded to pure Go.
 func (w *chatGPTProtocolRegister) sentinelHeaders(flow string) (map[string]string, error) {
-	if w.browserPage != nil && !w.browserSentinelDisabled {
-		w.syncSessionToBrowser()
-		current := strings.ToLower(w.browserPage.location())
-		if !strings.Contains(current, "auth.openai.com") {
-			target := w.authPageURL
-			if target == "" || !strings.Contains(target, "auth.openai.com") {
-				target = openAIAuth + "/about-you"
-			}
-			if navErr := w.browserPage.navigate(target, 12*time.Second); navErr != nil {
-				w.log(fmt.Sprintf("浏览器 Sentinel 页面不可用，后续改用纯 Go Sentinel: %s", truncateText(navErr.Error(), 120)))
-				w.browserSentinelDisabled = true
-			}
-			w.exportBrowserCookies()
+	if w.browserPage == nil {
+		return w.sentinel.buildHeaders(w.deviceID, flow)
+	}
+	if w.browserSentinelDisabled {
+		if browserAllowGoSentinel() {
+			return w.sentinel.buildHeaders(w.deviceID, flow)
 		}
-		if !w.browserSentinelDisabled {
-			headers, err := browserSentinelHeaders(w.browserPage, flow, w.log)
-			if err == nil {
-				w.exportBrowserCookies()
-				return headers, nil
+		return nil, fmt.Errorf("浏览器 Sentinel 已被禁用，且未设置 BROWSER_ALLOW_GO_SENTINEL=1")
+	}
+	w.syncSessionToBrowser()
+	current := strings.ToLower(w.browserPage.location())
+	if !strings.Contains(current, "auth.openai.com") {
+		target := w.authPageURL
+		if target == "" || !strings.Contains(target, "auth.openai.com") {
+			target = openAIAuth + "/about-you"
+		}
+		humanActionSleep(humanDelayNavigate, w.humanPace(), w.isCancelled)
+		if navErr := w.browserPage.navigate(target, 12*time.Second); navErr != nil {
+			w.log(fmt.Sprintf("浏览器 Sentinel 页面不可用: %s", truncateText(navErr.Error(), 120)))
+			if browserAllowGoSentinel() {
+				w.browserSentinelDisabled = true
+				return w.sentinel.buildHeaders(w.deviceID, flow)
 			}
-			w.log(fmt.Sprintf("Browser Sentinel token 生成失败，后续改用纯 Go Sentinel: %s", truncateText(err.Error(), 160)))
-			w.browserSentinelDisabled = true
+			return nil, fmt.Errorf("浏览器 Sentinel 页面不可用（已禁用纯 Go 静默降级）: %s", truncateText(navErr.Error(), 160))
+		}
+		w.exportBrowserCookies()
+	}
+	var headers map[string]string
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		var err error
+		headers, err = browserSentinelHeaders(w.browserPage, flow, w.log)
+		if err == nil {
+			w.exportBrowserCookies()
+			return headers, nil
+		}
+		lastErr = err
+		w.log(fmt.Sprintf("Browser Sentinel token 生成失败 (%d/2): %s", attempt, truncateText(err.Error(), 160)))
+		if attempt < 2 {
+			w.browserPage.humanIdleGesture(w.isCancelled)
+			humanActionSleep(humanDelayRetry, w.humanPace(), w.isCancelled)
 		}
 	}
-	return w.sentinel.buildHeaders(w.deviceID, flow)
+	w.browserSentinelDisabled = true
+	if browserAllowGoSentinel() {
+		w.log(fmt.Sprintf("按 BROWSER_ALLOW_GO_SENTINEL=1 显式降级纯 Go Sentinel: %s", truncateText(lastErrText(lastErr), 160)))
+		return w.sentinel.buildHeaders(w.deviceID, flow)
+	}
+	return nil, fmt.Errorf("Browser Sentinel token 生成失败（已禁用纯 Go 静默降级，可设置 BROWSER_ALLOW_GO_SENTINEL=1 显式允许）: %s", truncateText(lastErrText(lastErr), 200))
 }
 
 func (w *chatGPTProtocolRegister) browserCompleteCallback(continueURL string) error {
@@ -320,6 +356,7 @@ func (w *chatGPTProtocolRegister) browserCompleteCallback(continueURL string) er
 	if u == "" {
 		return fmt.Errorf("登录未返回可继续的 OAuth 回调地址")
 	}
+	humanActionSleep(humanDelayNavigate, w.humanPace(), w.isCancelled)
 	if err := page.navigate(u, 35*time.Second); err != nil {
 		w.log(fmt.Sprintf("Browser OAuth callback 导航状态: %s", truncateText(err.Error(), 120)))
 		if strings.TrimSpace(page.location()) == "" {
@@ -340,7 +377,7 @@ func (w *chatGPTProtocolRegister) browserCompleteCallback(continueURL string) er
 			landed = true
 			break
 		}
-		time.Sleep(300 * time.Millisecond)
+		humanShortPause(180, 420, w.isCancelled)
 	}
 	w.exportBrowserCookies()
 	if !landed {
@@ -422,10 +459,15 @@ func (w *chatGPTProtocolRegister) runWithOptionalBrowser(fn func() (map[string]a
 		}
 		w.log(fmt.Sprintf("纯 HTTP 协议模式未完成（%s），回退浏览器上下文重试", truncateText(pureErr.Error(), 160)))
 	}
+	seedID := strings.TrimSpace(w.email)
+	if seedID == "" {
+		seedID = w.deviceID
+	}
 	var result map[string]any
 	var runErr error
-	browserErr := withBrowser(w.proxy, true, "", "", w.userAgent, func(bctx context.Context) error {
-		w.browserPage = &browserPage{ctx: bctx}
+	profile := browserProfileForSeed(w.userAgent, "", browserProfileSeed(w.proxy, seedID, "chatgpt-protocol", ""))
+	browserErr := withBrowserProfile(w.proxy, true, "", "", profile, func(bctx context.Context) error {
+		w.browserPage = &browserPage{ctx: bctx, humanBaseline: w.humanPace()}
 		defer func() { w.browserPage = nil }()
 		result, runErr = fn()
 		if runErr != nil {
@@ -468,6 +510,21 @@ func (w *chatGPTProtocolRegister) browserOpenPage(target string) {
 // and session fetch attempts).
 func (w *chatGPTProtocolRegister) syncBrowserAuthPage(target string) {
 	if w.browserPage == nil || w.browserSentinelDisabled {
+		return
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return
+	}
+	// The auth app is an SPA: it keeps one page/SDK instance and changes
+	// auth_page steps client-side. Reloading the full auth bundle for every
+	// protocol step wastes several MB and triggers extra risk checks. Keep the
+	// existing auth tab as long as both the current and target URLs are on
+	// auth.openai.com; only navigate when crossing origins or entering auth.
+	current := strings.ToLower(w.browserPage.location())
+	if strings.Contains(current, "auth.openai.com") && strings.Contains(strings.ToLower(target), "auth.openai.com") {
+		w.syncSessionToBrowser()
+		w.exportBrowserCookies()
 		return
 	}
 	w.browserOpenPage(target)

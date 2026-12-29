@@ -69,8 +69,30 @@ var evalAwaitPromise = func(p *cdpRuntime.EvaluateParams) *cdpRuntime.EvaluatePa
 
 // withBrowser launches Chrome (or attaches to an existing CDP endpoint) and runs fn.
 func withBrowser(proxy string, headless bool, userDataDir, cdpURL, userAgent string, fn func(ctx context.Context) error) error {
+	profile := browserProfileForSeed(userAgent, "", browserProfileSeed(proxy, "", "", userDataDir))
+	return withBrowserProfile(proxy, headless, userDataDir, cdpURL, profile, fn)
+}
+
+// withBrowserProfile is withBrowser plus coherent timezone/locale/UA/viewport
+// overrides and a stable per-account profile directory.
+func withBrowserProfile(proxy string, headless bool, userDataDir, cdpURL string, profile browserProfile, fn func(ctx context.Context) error) error {
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	if profile.ViewportWidth <= 0 || profile.ViewportHeight <= 0 {
+		profile.ViewportWidth, profile.ViewportHeight = 1280, 800
+		profile.ScreenWidth, profile.ScreenHeight = 1280, 920
+	}
+	if profile.DeviceScaleFactor <= 0 {
+		profile.DeviceScaleFactor = 1
+	}
+	var profileRelease func()
+	if strings.TrimSpace(userDataDir) == "" && strings.TrimSpace(cdpURL) == "" {
+		if dir, release := acquirePersistentBrowserProfile(profile.Key); dir != "" {
+			userDataDir = dir
+			profileRelease = release
+			defer profileRelease()
+		}
+	}
 	var allocCtx context.Context
 	var allocCancel context.CancelFunc
 	if strings.TrimSpace(cdpURL) != "" {
@@ -84,11 +106,19 @@ func withBrowser(proxy string, headless bool, userDataDir, cdpURL, userAgent str
 			chromedp.ExecPath(exe),
 			chromedp.NoFirstRun,
 			chromedp.NoDefaultBrowserCheck,
-			chromedp.Flag("disable-gpu", true),
-			chromedp.Flag("no-sandbox", true),
-			chromedp.Flag("disable-dev-shm-usage", true),
 			chromedp.Flag("disable-blink-features", "AutomationControlled"),
-			chromedp.Flag("window-size", "1280,800"),
+			chromedp.Flag("window-size", fmt.Sprintf("%d,%d", profile.ViewportWidth, profile.ViewportHeight)),
+		}
+		if os.Getenv("BROWSER_DISABLE_GPU") == "1" {
+			opts = append(opts, chromedp.Flag("disable-gpu", true))
+		}
+		// Linux containers commonly run as root and need no-sandbox; desktop
+		// Windows/macOS sessions should keep the normal renderer sandbox.
+		if os.Getenv("BROWSER_NO_SANDBOX") == "1" || (runtime.GOOS == "linux" && os.Getenv("BROWSER_NO_SANDBOX") != "0") {
+			opts = append(opts, chromedp.Flag("no-sandbox", true))
+		}
+		if runtime.GOOS == "linux" && os.Getenv("BROWSER_DISABLE_DEV_SHM") != "0" {
+			opts = append(opts, chromedp.Flag("disable-dev-shm-usage", true))
 		}
 		opts = append(opts, browserOptimizationFlags()...)
 		if strings.TrimSpace(userDataDir) == "" && strings.TrimSpace(cdpURL) == "" && strings.TrimSpace(os.Getenv("BROWSER_DISABLE_CACHE")) != "1" {
@@ -112,8 +142,8 @@ func withBrowser(proxy string, headless bool, userDataDir, cdpURL, userAgent str
 			_ = os.MkdirAll(userDataDir, 0o755)
 			opts = append(opts, chromedp.UserDataDir(userDataDir))
 		}
-		if strings.TrimSpace(userAgent) != "" {
-			opts = append(opts, chromedp.UserAgent(userAgent))
+		if strings.TrimSpace(profile.UserAgent) != "" {
+			opts = append(opts, chromedp.UserAgent(profile.UserAgent))
 		}
 		allocCtx, allocCancel = chromedp.NewExecAllocator(parent, opts...)
 	}
@@ -127,6 +157,7 @@ func withBrowser(proxy string, headless bool, userDataDir, cdpURL, userAgent str
 	if err := chromedp.Run(ctx); err != nil {
 		return fmt.Errorf("启动 Chrome 失败: %w", err)
 	}
+	applyBrowserProfile(ctx, profile)
 	applyBrowserNetworkBlocking(ctx)
 	return fn(ctx)
 }
@@ -136,7 +167,11 @@ func withBrowser(proxy string, headless bool, userDataDir, cdpURL, userAgent str
 // ---------------------------------------------------------------------------
 
 type browserPage struct {
-	ctx context.Context
+	ctx           context.Context
+	humanBaseline float64
+	mouseX        float64
+	mouseY        float64
+	mouseReady    bool
 }
 
 type browserFetchResult struct {
@@ -254,7 +289,7 @@ func (p *browserPage) navigate(rawurl string, timeout time.Duration) error {
 		if state == "interactive" || state == "complete" {
 			return nil
 		}
-		time.Sleep(150 * time.Millisecond)
+		humanShortPause(90, 220, nil)
 	}
 	return nil
 }
@@ -312,7 +347,7 @@ func (p *browserPage) waitFor(jsPredicate string, timeout time.Duration) bool {
 		if err := p.evalValue(jsPredicate, &ok); err == nil && ok {
 			return true
 		}
-		time.Sleep(300 * time.Millisecond)
+		humanShortPause(120, 320, nil)
 	}
 	return false
 }
@@ -348,6 +383,32 @@ func (p *browserPage) cookieMap() map[string]string {
 		out[c.Name] = c.Value
 	}
 	return out
+}
+
+func (p *browserPage) cookieValueForURL(name, rawurl string) string {
+	if p == nil || strings.TrimSpace(rawurl) == "" {
+		return p.cookieValue(name)
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
+	defer cancel()
+	var value string
+	err := chromedp.Run(ctx, chromedp.ActionFunc(func(c context.Context) error {
+		list, err := cdpNetwork.GetCookies().WithURLs([]string{rawurl}).Do(c)
+		if err != nil {
+			return err
+		}
+		for _, item := range list {
+			if item != nil && item.Name == name && item.Value != "" {
+				value = item.Value
+				break
+			}
+		}
+		return nil
+	}))
+	if err != nil {
+		return ""
+	}
+	return value
 }
 
 func (p *browserPage) cookieValue(name string) string {
@@ -398,8 +459,9 @@ func (p *browserPage) setCookieFromSnapshot(s cookieSnapshot) {
 	}))
 }
 
-// Fill first visible input matching selectors with value (dispatching input/change events).
-func (p *browserPage) fillFirst(selectors []string, value string) bool {
+// fillFirstJS is the last-resort DOM fill used only when CDP mouse/keyboard
+// dispatch fails (for example, an element with no measurable box).
+func (p *browserPage) fillFirstJS(selectors []string, value string) bool {
 	if len(selectors) == 0 {
 		return false
 	}
@@ -437,8 +499,8 @@ func (p *browserPage) fillFirst(selectors []string, value string) bool {
 	return ok
 }
 
-// Click first visible element matching selectors.
-func (p *browserPage) clickFirst(selectors []string) bool {
+// clickFirstJS is the last-resort DOM click used only when CDP input fails.
+func (p *browserPage) clickFirstJS(selectors []string) bool {
 	if len(selectors) == 0 {
 		return false
 	}
@@ -466,8 +528,8 @@ func (p *browserPage) clickFirst(selectors []string) bool {
 	return ok
 }
 
-// Click first visible button/link whose trimmed text matches one of the given texts.
-func (p *browserPage) clickText(texts []string) bool {
+// clickTextJS is the last-resort DOM click used only when CDP input fails.
+func (p *browserPage) clickTextJS(texts []string) bool {
 	if len(texts) == 0 {
 		return false
 	}
@@ -497,7 +559,7 @@ func (p *browserPage) clickText(texts []string) bool {
 	return ok
 }
 
-func (p *browserPage) pressEnterOn(selector string) bool {
+func (p *browserPage) pressEnterOnJS(selector string) bool {
 	selJSON, _ := json.Marshal(selector)
 	expr := fmt.Sprintf(`(() => {
   const el = document.querySelector(%s);
@@ -578,7 +640,7 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 		if err := page.evalValueWithTimeout(expr, &result, 45*time.Second); err != nil {
 			lastErr = fmt.Errorf("Browser Protocol Sentinel token 评估失败: %w", err)
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * time.Second)
+				humanShortPause(700, 1600, nil)
 			}
 			continue
 		}
@@ -592,7 +654,7 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 		if msg := strings.TrimSpace(strVal(result["timeout"])); msg != "" {
 			lastErr = fmt.Errorf("Browser Protocol Sentinel token 超时: %s", msg)
 			logFn(fmt.Sprintf("Browser Protocol Sentinel token 超时，重试 (%d/3): %s", attempt, msg))
-			time.Sleep(time.Second)
+			humanShortPause(700, 1600, nil)
 			continue
 		}
 		tokenMap, ok := result["token"].(map[string]any)
@@ -628,7 +690,7 @@ func browserSentinelHeaders(page *browserPage, flow string, logFn func(string)) 
 		}
 		if attempt < 3 {
 			logFn(fmt.Sprintf("Browser Protocol Sentinel token 不完整，重新生成 (%d/3): %s", attempt, strings.Join(lastMissing, ", ")))
-			time.Sleep(time.Second)
+			humanShortPause(700, 1600, nil)
 		}
 	}
 	if lastErr != nil {
@@ -727,14 +789,14 @@ func (t *browserFetchOAuthTransport) completeExternal(rawurl string, waiter *oau
 			return cb, nil
 		}
 		if strings.HasPrefix(current, chatGPTApp) {
-			time.Sleep(1 * time.Second)
+			humanShortPause(800, 1500, nil)
 			if waiter != nil && waiter.fired() {
 				cb, _ := waiter.wait(1)
 				return cb, nil
 			}
 			break
 		}
-		time.Sleep(300 * time.Millisecond)
+		humanShortPause(220, 480, nil)
 	}
 	return nil, fmt.Errorf("Codex OAuth 浏览器协议 external_url 未到达本地回调")
 }
@@ -853,9 +915,11 @@ func performCodexOAuthLoginWithMode(opts codexOAuthOptions) (map[string]any, err
 		}
 		return nil, fmt.Errorf("Codex OAuth 需要账号密码")
 	}
+	profile := browserProfileForSeed(codexAuthBrowserUA, "", browserProfileSeed(opts.Proxy, email, "codex-oauth", opts.UserDataDir))
 	var result map[string]any
-	err := withBrowser(opts.Proxy, opts.Headless, opts.UserDataDir, opts.CDPURL, codexAuthBrowserUA, func(ctx context.Context) error {
-		page := &browserPage{ctx: ctx}
+	err := withBrowserProfile(opts.Proxy, opts.Headless, opts.UserDataDir, opts.CDPURL, profile, func(ctx context.Context) error {
+		page := &browserPage{ctx: ctx, humanBaseline: newHumanBaseline()}
+		humanActionSleep(humanDelayNavigate, 1, nil)
 		cookieMap := codexOAuthSessionCookieMap(opts.SessionToken, opts.Cookies)
 		for name, value := range cookieMap {
 			switch name {
@@ -872,6 +936,8 @@ func performCodexOAuthLoginWithMode(opts codexOAuthOptions) (map[string]any, err
 		if err := page.navigate("https://auth.openai.com/robots.txt", 30*time.Second); err != nil {
 			logFn(fmt.Sprintf("Codex OAuth 打开 auth 页面失败（继续）: %s", truncateText(err.Error(), 120)))
 		}
+		page.humanWarmUp(nil)
+		humanActionSleep(humanDelayRead, 1, nil)
 		transport := &browserFetchOAuthTransport{page: page, log: logFn, timeoutMs: 60000}
 		var lastErr error
 		for attemptIndex := 1; attemptIndex <= 2; attemptIndex++ {
@@ -904,6 +970,7 @@ func performCodexOAuthLoginWithMode(opts codexOAuthOptions) (map[string]any, err
 				return err
 			}
 			logFn(fmt.Sprintf("Codex OAuth 浏览器协议链遇到瞬时异常，重新生成授权链重试: %s", truncateText(err.Error(), 240)))
+			humanActionSleep(humanDelayRetry, 1, nil)
 		}
 		return lastErr
 	})

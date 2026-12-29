@@ -25,6 +25,25 @@ var AccountCheckDefaults = map[string]string{
 	"account_validity_proxy_url":               "",
 }
 
+// Browser resource blocking keys. Images, fonts and media default to off to
+// preserve rendering and anti-bot behavior; analytics and telemetry default to
+// on because they are pure traffic overhead.
+const (
+	BrowserBlockImagesKey    = "browser_block_images"
+	BrowserBlockFontsKey     = "browser_block_fonts"
+	BrowserBlockMediaKey     = "browser_block_media"
+	BrowserBlockTelemetryKey = "browser_block_telemetry"
+	BrowserBlockAdsKey       = "browser_block_ads"
+)
+
+var BrowserResourceDefaults = map[string]string{
+	BrowserBlockImagesKey:    "false",
+	BrowserBlockFontsKey:     "false",
+	BrowserBlockMediaKey:     "false",
+	BrowserBlockTelemetryKey: "true",
+	BrowserBlockAdsKey:       "true",
+}
+
 // AutoRegisterDefaults mirrors core.auto_register_settings.DEFAULTS.
 var AutoRegisterDefaults = map[string]string{
 	"auto_register_enabled":                      "false",
@@ -72,6 +91,9 @@ func BaseConfigKeys() map[string]bool {
 	for k := range AccountCheckDefaults {
 		keys[k] = true
 	}
+	for k := range BrowserResourceDefaults {
+		keys[k] = true
+	}
 	return keys
 }
 
@@ -98,6 +120,9 @@ func GetFlatConfig() map[string]string {
 		data[k] = v
 	}
 	for k, v := range AccountCheckDefaults {
+		data[k] = v
+	}
+	for k, v := range BrowserResourceDefaults {
 		data[k] = v
 	}
 	for k, v := range AutoRegisterDefaults {
@@ -183,4 +208,31 @@ func ValidateFrontProxyURL(value string) (string, error) {
 // FrontProxyURL returns the configured front proxy URL.
 func FrontProxyURL() string {
 	return strings.TrimSpace(core.ConfigGet("front_proxy_url", ""))
+}
+
+// BrowserResourceSettings returns the effective blocking switches, merging
+// stored values with defaults.
+func BrowserResourceSettings() map[string]bool {
+	stored := core.ConfigGetAll()
+	out := make(map[string]bool, len(BrowserResourceDefaults))
+	for key, def := range BrowserResourceDefaults {
+		raw, ok := stored[key]
+		if !ok {
+			raw = def
+		}
+		out[key] = core.Truthy(raw)
+	}
+	return out
+}
+
+// NormalizeBrowserResourceValue validates and normalizes a switch value.
+func NormalizeBrowserResourceValue(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes", "on":
+		return "true", true
+	case "false", "0", "no", "off", "":
+		return "false", true
+	default:
+		return "", false
+	}
 }

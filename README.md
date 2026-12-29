@@ -58,6 +58,7 @@ conda run -n kafa go build -o fuckgpt-go.exe .
 
 - 协议注册默认与主项目当前实现一致：**浏览器上下文 Sentinel 优先**（授权会话初始化及密码/验证码/创建账号的 Sentinel token 均由真实浏览器上下文中的官方 SDK 生成，避免创建账号被 OpenAI 风控 `registration_disallowed`）；遇到纯 HTTP 可恢复的错误（如已提交邮箱的 `invalid_auth_step`）直接在纯 HTTP 会话中重发并校验邮箱验证码。设置 `CHATGPT_PROTOCOL_PURE_HTTP=1` 可切回低流量的纯 HTTP 优先模式（约 0.1–0.5 MB/次，但创建账号更容易被风控拒绝）。
 - 代理服务配置需与主项目保持一致（前置代理 `front_proxy_url` 与 `proxy/api_extract` 的 `proxy_api_url`）；旧代理池（如 region=kr 的 udealproxy）出口容易被 OpenAI 拒绝。
-- 浏览器上下文（浏览器注册、回退、Codex OAuth 等）默认启用资源拦截（图片/字体/媒体/统计与 Chrome 后台上报域名）及共享磁盘缓存 `data/browser-cache`（跨账号复用静态 JS/CSS），并用后台网络禁用参数减少 Chrome 自身流量。
-- 开关：`BROWSER_OPTIMIZE=0` 关闭浏览器优化；`BROWSER_BLOCK_RESOURCES=0` 仅关闭资源拦截；`BROWSER_DISABLE_CACHE=1` 关闭共享缓存；`BROWSER_CACHE_DIR=...` 自定义缓存目录。
+- 浏览器上下文（浏览器注册、回退、Codex OAuth 等）默认拦截第三方广告/统计与 Sentry/Cloudflare Insights 遥测，并使用共享磁盘缓存 `data/browser-cache`（跨账号复用静态 JS/CSS）及后台网络禁用参数减少 Chrome 自身流量。
+- 侧边栏「资源拦截」页面可分别开关图片、字体、媒体、Cloudflare/Sentry 遥测与广告统计；默认仅开启广告统计和遥测，图片/字体/媒体按需开启。保存后对新启动的浏览器生效。
+- 环境变量开关：`BROWSER_OPTIMIZE=0` 关闭浏览器优化；`BROWSER_BLOCK_RESOURCES=0` 仅关闭全部资源拦截；`BROWSER_DISABLE_CACHE=1` 关闭共享缓存；`BROWSER_CACHE_DIR=...` 自定义缓存目录。
 - 所有阶段的实测流量仍会通过本地计量代理写入 `account_traffic_events`，账号页“流量”列可查看明细。

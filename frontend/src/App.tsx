@@ -36,6 +36,7 @@ import {
   Bot,
   SlidersHorizontal,
   RotateCcw,
+  Gauge,
 } from "lucide-react";
 
 const Accounts = lazy(() => import("@/pages/Accounts"));
@@ -45,6 +46,7 @@ const Workflows = lazy(() => import("@/pages/Workflows"));
 const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
 const KakaoPipeline = lazy(() => import("@/pages/KakaoPipeline"));
 const AutoRegisterPage = lazy(() => import("@/pages/AutoRegisterPage"));
+const BrowserResources = lazy(() => import("@/pages/BrowserResources"));
 
 type NavItem = {
   path: string;
@@ -76,13 +78,14 @@ const NAV_ITEMS: NavItem[] = [
   { path: "/tasks", labelKey: "nav.tasks", icon: ListChecks },
   { path: "/auto-register", label: "自动注册", icon: Bot },
   { path: "/workflows", labelKey: "nav.workflows", icon: GitBranch },
+  { path: "/browser-resources", labelKey: "nav.browserResources", icon: Gauge },
   { path: "/settings", labelKey: "nav.settings", icon: SettingsIcon },
 ];
 
 const NAV_GROUPS = [
   { title: "nav.workspace", paths: ["/", "/accounts/chatgpt", "/mailboxes"] },
   { title: "nav.activity", paths: ["/tasks", "/auto-register", "/workflows", "/kakao-pipeline"] },
-  { title: "nav.system", paths: ["/settings"] },
+  { title: "nav.system", paths: ["/browser-resources", "/settings"] },
 ] as const;
 
 function Brand() {
@@ -245,6 +248,7 @@ function Shell({
   const page = NAV_ITEMS.find(item => item.path === location.pathname);
   const isSettings = location.pathname === "/settings";
   const isAutoRegister = location.pathname === "/auto-register";
+  const isCompactWorkspace = isSettings || location.pathname === "/" || location.pathname === "/browser-resources";
   const settingsSearch = isSettings ? location.search : "";
   const pageTitle = page?.labelKey ? t(page.labelKey) : page?.label;
 
@@ -286,7 +290,7 @@ function Shell({
         <div className="flex min-h-0 min-w-0 flex-1">
           {isAutoRegister && <AutoRegisterContextSidebar />}
           <main ref={main} className="min-h-0 min-w-0 flex-1 overflow-auto">
-          <div className={cn("workspace", isSettings || location.pathname === "/" ? "max-w-6xl" : "max-w-[1680px]")}>
+          <div className={cn("workspace", isCompactWorkspace ? "max-w-6xl" : "max-w-[1680px]")}>
             {isSettings && <div className={collapsed ? "" : "md:hidden"}><SettingsLinks /></div>}
             {isAutoRegister && <div className="auto-register-mobile-nav md:hidden"><AutoRegisterLinks /></div>}
             <UpdateBanner />
@@ -299,6 +303,7 @@ function Shell({
                 <Route path="/tasks" element={<TaskHistory />} />
                 <Route path="/auto-register" element={<AutoRegisterPage />} />
                 <Route path="/workflows" element={<Workflows />} />
+                <Route path="/browser-resources" element={<BrowserResources />} />
                 <Route
                   path="/settings"
                   element={<SettingsPage theme={theme} setTheme={setTheme} />}

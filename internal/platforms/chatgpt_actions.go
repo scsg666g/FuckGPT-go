@@ -421,6 +421,7 @@ func chatgptResetPasswordAction(account map[string]any, extra map[string]any, pr
 		resetError = "invalid_auth_step: forced add-password mode"
 	} else {
 		worker := newChatGPTProtocolRegister(proxy, otpCallback, ctx.Log, ctx.CancelCheck)
+		worker.email = strings.TrimSpace(email)
 		_, err := worker.runWithOptionalBrowser(func() (map[string]any, error) {
 			return worker.resetPasswordExisting(email, newPassword, totpSecret, otpCallback)
 		})
@@ -436,6 +437,7 @@ func chatgptResetPasswordAction(account map[string]any, extra map[string]any, pr
 		if strings.Contains(lowered, "invalid_auth_step") || strings.Contains(lowered, "invalid_state") || strings.Contains(lowered, "password_reset_required") {
 			ctx.log("重置密码路径不可用，改用补设密码流程...")
 			worker := newChatGPTProtocolRegister(proxy, otpCallback, ctx.Log, ctx.CancelCheck)
+			worker.email = strings.TrimSpace(email)
 			_, addErr := worker.runWithOptionalBrowser(func() (map[string]any, error) {
 				return worker.addPasswordExisting(email, newPassword, totpSecret, otpCallback)
 			})

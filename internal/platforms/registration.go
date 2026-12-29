@@ -26,6 +26,7 @@ type registerContext struct {
 	Link             func() (string, error)
 	Log              func(string)
 	CancelCheck      func() bool
+	humanBaseline    float64
 }
 
 func (c *registerContext) log(message string) {
@@ -45,16 +46,12 @@ func (c *registerContext) raiseIfCancelled() error {
 	return nil
 }
 
-// registrationStepDelay pauses for a random 1.1-3.0 seconds (in 0.1s steps)
-// between registration steps to mimic human pacing and avoid risk-control
-// triggers. The wait stops early when the task is cancelled.
-func registrationStepDelay(cancelCheck func() bool) {
-	delay := time.Duration(randIntRange(11, 30)) * 100 * time.Millisecond
-	sleepInterruptible(delay.Seconds(), cancelCheck)
-}
-
+// registerStepDelay pauses using the shared humanized timing distribution
+// (lognormal median plus occasional long tail), never a fixed interval.
 func registerStepDelay(ctx *registerContext) error {
-	registrationStepDelay(func() bool { return ctx != nil && ctx.cancelled() })
+	humanActionSleep(humanDelayStep, ctx.humanPace(), func() bool {
+		return ctx != nil && ctx.cancelled()
+	})
 	if ctx == nil {
 		return nil
 	}

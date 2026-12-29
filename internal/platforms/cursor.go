@@ -867,6 +867,11 @@ func cursorBrowserContinue(page *browserPage) bool {
 }
 
 func cursorFillWorkOSOtp(page *browserPage, code string) bool {
+	// Prefer trusted per-character input; fall back to JS only for unusual
+	// multi-box layouts where the visible boxes are not focusable.
+	if page.fillOTP([]string{`input[name="otp"]`, `input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`, `input[maxlength="1"]`}, code) {
+		return true
+	}
 	// WorkOS 6-box OTP: fill the first visible box with the full code or per-box digits.
 	codeJSON, _ := json.Marshal(code)
 	expr := fmt.Sprintf(`(() => {
@@ -916,17 +921,23 @@ func cursorBrowserRegister(ctx *registerContext) (map[string]any, error) {
 	if password == "" {
 		password = generateCursorPassword()
 	}
+	cancelCheck := func() bool { return ctx.cancelled() }
+	delay := func(kind humanDelayKind) { browserActionDelay(ctx, kind) }
+	short := func(minMS, maxMS int) { humanShortPause(minMS, maxMS, cancelCheck) }
 	var result map[string]any
-	err = withBrowser(ctx.Proxy, headless, userDataDir, cdpURL, cursorUA, func(bctx context.Context) error {
-		page := &browserPage{ctx: bctx}
+	err = withBrowserProfile(ctx.Proxy, headless, userDataDir, cdpURL, browserProfileForContext(ctx, cursorUA), func(bctx context.Context) error {
+		page := &browserPage{ctx: bctx, humanBaseline: ctx.humanPace()}
 		nonce := uuidV4()
 		state := pythonQuote(fmt.Sprintf(`{"returnTo": "/dashboard", "nonce": "%s"}`, nonce), "")
 		redirect := pythonQuote("https://cursor.com/api/auth/callback", "")
 		signupURL := cursorAuthURL + "/sign-up?client_id=client_01GS6W3C96KW4WRS6Z93JCE2RJ&redirect_uri=" + redirect + "&state=" + state
 		ctx.log("打开 Cursor 注册页")
+		delay(humanDelayNavigate)
 		if err := page.navigate(signupURL, 45*time.Second); err != nil {
 			return fmt.Errorf("Cursor 注册页打开失败: %v", err)
 		}
+		page.humanWarmUp(cancelCheck)
+		delay(humanDelayRead)
 		ctx.log("等待注册表单...")
 		formReady := page.waitFor(`Boolean(document.querySelector('input[name="firstName"], input[name="first_name"], input[name="email"]'))`, 60*time.Second)
 		if !formReady {
@@ -940,13 +951,13 @@ func cursorBrowserRegister(ctx *registerContext) (map[string]any, error) {
 		if !page.fillFirst([]string{`input[name="email"]`}, email) {
 			return fmt.Errorf("未找到邮箱输入框")
 		}
-		time.Sleep(500 * time.Millisecond)
+		delay(humanDelaySubmit)
 		ctx.log("点击 Continue")
 		if !cursorBrowserContinue(page) {
 			page.pressEnterOn(`input[name="email"]`)
 		}
 		// Turnstile check
-		time.Sleep(3 * time.Second)
+		short(1700, 3200)
 		needsTurnstile := page.waitFor(`Boolean(document.querySelector('.cf-turnstile, [data-sitekey], iframe[src*="challenges.cloudflare.com"]'))`, 3*time.Second)
 		if needsTurnstile {
 			ctx.log("检测到 Turnstile，尝试解决...")
@@ -961,9 +972,9 @@ func cursorBrowserRegister(ctx *registerContext) (map[string]any, error) {
 			if token != "" {
 				ctx.log(fmt.Sprintf("注入 Turnstile token (%s...)", truncateText(token, 40)))
 				_ = page.evalValue(cursorInjectTurnstileJS(token), nil)
-				time.Sleep(2 * time.Second)
+				delay(humanDelayRead)
 				cursorBrowserContinue(page)
-				time.Sleep(3 * time.Second)
+				short(1700, 3200)
 			} else {
 				// Wait for manual/invisible Turnstile (bounded).
 				page.waitFor(`!document.querySelector('.cf-turnstile:not(:empty), iframe[src*="challenges.cloudflare.com"]')`, 20*time.Second)
@@ -973,14 +984,14 @@ func cursorBrowserRegister(ctx *registerContext) (map[string]any, error) {
 		if page.waitFor(`Boolean(document.querySelector('input[type="password"]'))`, 8*time.Second) {
 			ctx.log("检测到密码设置页，填写密码...")
 			page.fillFirst(chatGPTPasswordSelectors, password)
-			time.Sleep(500 * time.Millisecond)
+			delay(humanDelaySubmit)
 			cursorBrowserContinue(page)
-			time.Sleep(2 * time.Second)
+			delay(humanDelayRead)
 			// Another Turnstile after password
 			if page.waitFor(`Boolean(iframe[src*="challenges.cloudflare.com"])`, 2*time.Second) && captcha != nil {
 				if tk, err := captcha.SolveTurnstile(cursorAuthURL, cursorTurnstileSitekey); err == nil && strings.TrimSpace(tk) != "" {
 					_ = page.evalValue(cursorInjectTurnstileJS(strings.TrimSpace(tk)), nil)
-					time.Sleep(2 * time.Second)
+					delay(humanDelayRead)
 					cursorBrowserContinue(page)
 				}
 			}
@@ -1001,7 +1012,7 @@ func cursorBrowserRegister(ctx *registerContext) (map[string]any, error) {
 		}
 		ctx.log(fmt.Sprintf("验证码: %s", code))
 		cursorFillWorkOSOtp(page, code)
-		time.Sleep(1 * time.Second)
+		delay(humanDelayOTP)
 		if strings.Contains(page.location(), "email-verification") {
 			page.pressEnterOn(`input[name="otp"], input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"]`)
 		}
@@ -1019,7 +1030,7 @@ func cursorBrowserRegister(ctx *registerContext) (map[string]any, error) {
 				}
 				break
 			}
-			time.Sleep(time.Second)
+			short(650, 1450)
 		}
 		if token == "" {
 			return fmt.Errorf("未获取到 WorkosCursorSessionToken")
@@ -1048,13 +1059,18 @@ func cursorOAuthBrowserRegister(ctx *registerContext) (map[string]any, error) {
 	userDataDir := ctx.extraString("chrome_user_data_dir", "")
 	cdpURL := ctx.extraString("chrome_cdp_url", "")
 	oauthProvider := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(ctx.Extra["oauth_provider"], ctx.Extra["oauth_provider_name"])))
+	cancelCheck := func() bool { return ctx.cancelled() }
+	delay := func(kind humanDelayKind) { browserActionDelay(ctx, kind) }
+	short := func(minMS, maxMS int) { humanShortPause(minMS, maxMS, cancelCheck) }
 	var result map[string]any
-	err := withBrowser(ctx.Proxy, headless, userDataDir, cdpURL, cursorUA, func(bctx context.Context) error {
-		page := &browserPage{ctx: bctx}
+	err := withBrowserProfile(ctx.Proxy, headless, userDataDir, cdpURL, browserProfileForContext(ctx, cursorUA), func(bctx context.Context) error {
+		page := &browserPage{ctx: bctx, humanBaseline: ctx.humanPace()}
+		delay(humanDelayNavigate)
 		if err := page.navigate(cursorAuthURL+"/sign-up", 45*time.Second); err != nil {
 			return err
 		}
-		time.Sleep(2 * time.Second)
+		page.humanWarmUp(cancelCheck)
+		delay(humanDelayRead)
 		if oauthProvider != "" {
 			labels := map[string][]string{
 				"google":    {"Continue with Google", "Google", "Sign in with Google"},
@@ -1068,7 +1084,7 @@ func cursorOAuthBrowserRegister(ctx *registerContext) (map[string]any, error) {
 			}
 			if !page.clickText(texts) {
 				_ = page.navigate(cursorAuthURL+"/", 30*time.Second)
-				time.Sleep(2 * time.Second)
+				delay(humanDelayRead)
 				page.clickText(texts)
 			}
 		}
@@ -1091,7 +1107,7 @@ func cursorOAuthBrowserRegister(ctx *registerContext) (map[string]any, error) {
 				}
 				break
 			}
-			time.Sleep(time.Second)
+			short(650, 1450)
 		}
 		if token == "" {
 			return fmt.Errorf("Cursor 浏览器登录未在 %d 秒内拿到 Session Token", timeout)

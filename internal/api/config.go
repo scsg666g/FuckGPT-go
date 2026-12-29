@@ -81,6 +81,16 @@ func RegisterConfig(mux *http.ServeMux) {
 		for k, v := range rawData {
 			data[k] = str(v)
 		}
+		for key := range providers.BrowserResourceDefaults {
+			if v, exists := data[key]; exists {
+				normalized, ok := providers.NormalizeBrowserResourceValue(v)
+				if !ok {
+					fail(w, 422, "浏览器资源拦截开关值无效: "+key)
+					return
+				}
+				data[key] = normalized
+			}
+		}
 		if v, exists := data["registration_mail_code_timeout_seconds"]; exists {
 			value := strings.TrimSpace(v)
 			if value != "" {

@@ -1,0 +1,1 @@
+注意：编译.bat 只编译 Go 后端，不会构建前端。如果修改了 frontend/src，仍需要先在 frontend 目录执行 npm run build。
