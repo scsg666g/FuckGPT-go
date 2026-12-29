@@ -28,6 +28,13 @@ var chatGPTContinueTexts = []string{
 	"続ける", "続行", "確認", "認証", "次へ", "Finish creating account", "Create account",
 }
 
+// browserStepDelay pauses for a random 1.1-3.0 seconds (in 0.1s steps)
+// between browser registration steps to mimic human pacing and avoid
+// risk-control triggers. The wait stops early when the task is cancelled.
+func browserStepDelay(ctx *registerContext) {
+	registrationStepDelay(func() bool { return ctx != nil && ctx.cancelled() })
+}
+
 func chatGPTBrowserHeaded(ctx *registerContext) bool {
 	visible := ctx.extraTruthy("browser_visible")
 	switch ctx.ExecutorType {
@@ -95,6 +102,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	for _, domain := range []string{"chatgpt.com", ".chatgpt.com", "openai.com", "auth.openai.com", ".auth.openai.com"} {
 		page.setCookie("oai-did", deviceID, domain, "/", true)
 	}
+	browserStepDelay(ctx)
 	ctx.log("Browser Protocol: 使用页面内 Fetch 初始化授权会话")
 	csrfToken := ""
 	_ = page.navigate(chatGPTApp+"/api/auth/csrf", 30*time.Second)
@@ -123,6 +131,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	form.Set("callbackUrl", chatGPTApp+"/")
 	form.Set("csrfToken", csrfToken)
 	form.Set("json", "true")
+	browserStepDelay(ctx)
 	signin := page.fetch(chatGPTApp+"/api/auth/signin/openai?"+query.Encode(), "POST", map[string]string{
 		"accept": "application/json", "referer": chatGPTApp + "/", "origin": chatGPTApp,
 		"content-type": "application/x-www-form-urlencoded",
@@ -143,6 +152,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		return nil, fmt.Errorf("Browser Protocol 授权页缺少 auth_page")
 	}
 	passwordURL := chatGPTAuthScopedURLFromToken("/create-account/password", token)
+	browserStepDelay(ctx)
 	ctx.log("Browser Protocol: 打开密码注册 Origin")
 	if err := page.navigate(passwordURL, 45*time.Second); err != nil {
 		return nil, fmt.Errorf("Browser Protocol 打开密码页失败: %v", err)
@@ -151,6 +161,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		return nil, fmt.Errorf("Browser Protocol 未进入 OpenAI Auth Origin")
 	}
 	ctx.log("Browser Protocol: 页面内 Fetch 提交注册密码")
+	browserStepDelay(ctx)
 	passwordHeaders, err := browserSentinelHeadersForRegister(page, "username_password_create", deviceID, ctx)
 	if err != nil {
 		return nil, err
@@ -178,6 +189,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	}
 	ctx.log("ChatGPT 登录密码设置成功，验证码已触发")
 	ctx.log("Browser Protocol: 跟随 OTP 发送导航")
+	browserStepDelay(ctx)
 	otpPageURL = urlJoin(openAIAuth, passwordContinue)
 	if err := page.navigate(otpPageURL, 45*time.Second); err != nil {
 		ctx.log(fmt.Sprintf("Browser Protocol OTP 页导航状态: %s", truncateText(err.Error(), 120)))
@@ -195,6 +207,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	if strings.Contains(lowerContinue, "chatgpt.com") || strings.Contains(lowerContinue, "/api/auth/callback") {
 		return nil, fmt.Errorf("检测到已有账号（OTP 校验后直接进入已有认证回调，未创建新账号资料），已归档并跳过该邮箱")
 	}
+	browserStepDelay(ctx)
 	if err := page.navigate(urlJoin(openAIAuth, otpContinue), 45*time.Second); err != nil {
 		ctx.log(fmt.Sprintf("Browser Protocol about-you 导航状态: %s", truncateText(err.Error(), 120)))
 	}
@@ -209,6 +222,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		if ctx.cancelled() {
 			return nil, fmt.Errorf("任务已取消")
 		}
+		browserStepDelay(ctx)
 		ctx.log(fmt.Sprintf("Browser Protocol: 页面内 Fetch 创建账号资料 (%d/3)", attempt))
 		createHeaders, sentinelErr := browserSentinelHeadersForRegister(page, "oauth_create_account", deviceID, ctx)
 		if sentinelErr != nil {
@@ -244,6 +258,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 		return nil, fmt.Errorf("任务已取消")
 	}
 	ctx.log("Browser Protocol: 跟随 OAuth callback")
+	browserStepDelay(ctx)
 	if err := page.navigate(urlJoin(openAIAuth, callbackURL), 45*time.Second); err != nil {
 		ctx.log(fmt.Sprintf("Browser Protocol OAuth callback 导航状态: %s", truncateText(err.Error(), 120)))
 	}
@@ -256,6 +271,7 @@ func chatGPTBrowserProtocolFlow(page *browserPage, ctx *registerContext) (map[st
 	}
 	// Give cookies a moment to settle.
 	time.Sleep(1 * time.Second)
+	browserStepDelay(ctx)
 	sessionRes := page.fetch(chatGPTApp+"/api/auth/session", "GET", map[string]string{"accept": "application/json"}, "", "follow", 30000)
 	sessionData := mapVal(sessionRes.Data)
 	accessToken := strings.TrimSpace(strVal(sessionData["accessToken"]))
@@ -335,6 +351,7 @@ func browserResendOTP(page *browserPage, ctx *registerContext) error {
 		if ctx.cancelled() {
 			return fmt.Errorf("任务已取消")
 		}
+		browserStepDelay(ctx)
 		res := page.fetch(openAIAuth+item.path, "POST", map[string]string{
 			"accept": "application/json", "content-type": "application/json",
 		}, item.body, "follow", 30000)
@@ -374,10 +391,12 @@ func browserWaitAndValidateOTP(page *browserPage, otpPageURL, deviceID string, c
 			return nil, fmt.Errorf("任务已取消")
 		}
 		if otpPageURL != "" && strings.TrimSpace(page.location()) != otpPageURL {
+			browserStepDelay(ctx)
 			if navErr := page.navigate(otpPageURL, 30*time.Second); navErr != nil {
 				ctx.log(fmt.Sprintf("Browser Protocol OTP 页同步导航状态: %s", truncateText(navErr.Error(), 120)))
 			}
 		}
+		browserStepDelay(ctx)
 		otpHeaders, sentinelErr := browserSentinelHeadersForRegister(page, "email_otp_validate", deviceID, ctx)
 		if sentinelErr != nil {
 			return nil, sentinelErr
@@ -444,6 +463,7 @@ func chatGPTBrowserAuthorize(page *browserPage, authorizeURL string, ctx *regist
 			return fmt.Errorf("任务已取消")
 		}
 		navigated = false
+		browserStepDelay(ctx)
 		err := page.navigate(authorizeURL, 30*time.Second)
 		current := page.location()
 		if err == nil || (current != "" && strings.Contains(current, "/oauth/authorize")) {

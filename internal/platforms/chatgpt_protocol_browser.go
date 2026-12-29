@@ -123,7 +123,7 @@ func (w *chatGPTProtocolRegister) browserAuthorizeAndWait(authorizeURL string) (
 	lastState := "failed"
 	navigated := false
 	for attempt := 1; attempt <= 3; attempt++ {
-		if err := w.checkCancelled(); err != nil {
+		if err := w.stepDelay(); err != nil {
 			return "", err
 		}
 		navigated = false
@@ -155,8 +155,6 @@ func (w *chatGPTProtocolRegister) browserAuthorizeAndWait(authorizeURL string) (
 			} else {
 				w.log(fmt.Sprintf("Authorize 停留在中间页面（缺少 auth_page）(%d/3)，重新加载授权页...", attempt))
 			}
-		} else if attempt < 3 {
-			time.Sleep(time.Duration(attempt) * 1500 * time.Millisecond)
 		}
 	}
 	w.log(fmt.Sprintf("Authorize -> %s", truncateText(finalURL, 120)))
@@ -175,12 +173,18 @@ func (w *chatGPTProtocolRegister) browserInitializeSignup(email string) (string,
 	for _, domain := range []string{"chatgpt.com", ".chatgpt.com", "openai.com", "auth.openai.com", ".auth.openai.com"} {
 		page.setCookie("oai-did", w.deviceID, domain, "/", true)
 	}
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	csrfToken := ""
 	_ = page.navigate(chatGPTApp+"/api/auth/csrf", 30*time.Second)
 	if body := page.bodyText(); strings.HasPrefix(body, "{") {
 		csrfToken = strings.TrimSpace(strVal(jsonObjectFromString(body)["csrfToken"]))
 	}
 	if csrfToken == "" {
+		if err := w.stepDelay(); err != nil {
+			return "", err
+		}
 		csrf := page.fetch(chatGPTApp+"/api/auth/csrf", "GET", map[string]string{
 			"accept": "application/json", "referer": chatGPTApp + "/",
 		}, "", "follow", 30000)
@@ -204,6 +208,9 @@ func (w *chatGPTProtocolRegister) browserInitializeSignup(email string) (string,
 	form.Set("callbackUrl", chatGPTApp+"/")
 	form.Set("csrfToken", csrfToken)
 	form.Set("json", "true")
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	signin := page.fetch(chatGPTApp+"/api/auth/signin/openai?"+query.Encode(), "POST", map[string]string{
 		"accept": "application/json", "referer": chatGPTApp + "/", "origin": chatGPTApp,
 		"content-type": "application/x-www-form-urlencoded",

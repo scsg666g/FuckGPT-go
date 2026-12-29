@@ -207,6 +207,9 @@ func cursorProtocolRegister(ctx *registerContext) (map[string]any, error) {
 	client := newCursorRegister(ctx.Proxy, ctx.log)
 	ctx.log(fmt.Sprintf("邮箱: %s", email))
 	ctx.log("Step1: 获取 session...")
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	stateEncoded, _, err := client.step1GetSession()
 	if err != nil {
 		return nil, err
@@ -215,6 +218,9 @@ func cursorProtocolRegister(ctx *registerContext) (map[string]any, error) {
 		return nil, err
 	}
 	ctx.log("Step2: 提交邮箱...")
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	if err := client.step2SubmitEmail(email, stateEncoded); err != nil {
 		return nil, err
 	}
@@ -222,6 +228,9 @@ func cursorProtocolRegister(ctx *registerContext) (map[string]any, error) {
 		return nil, err
 	}
 	ctx.log("Step3: 提交密码 + Turnstile...")
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	captcha, err := makeCaptchaSolver(ctx.CaptchaSolver, ctx.ExecutorType, ctx.Extra, cursorProtocolCaptchaOrder)
 	if err != nil {
 		return nil, err
@@ -243,11 +252,17 @@ func cursorProtocolRegister(ctx *registerContext) (map[string]any, error) {
 	}
 	ctx.log(fmt.Sprintf("验证码: %s", otp))
 	ctx.log("Step4: 提交 OTP...")
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	authCode, err := client.step4SubmitOtp(otp, email, stateEncoded)
 	if err != nil {
 		return nil, err
 	}
 	ctx.log("Step5: 获取 Token...")
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	token, err := client.step5GetToken(authCode, stateEncoded)
 	if err != nil {
 		return nil, err

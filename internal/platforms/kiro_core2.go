@@ -13,7 +13,6 @@ import (
 // Step 7: send-otp
 func (k *kiroRegister) step7SendOtp(email string) map[string]any {
 	k.log(fmt.Sprintf("Step 7: send-otp to %s...", email))
-	time.Sleep(time.Duration(randIntRange(2000, 4000)) * time.Millisecond)
 	payload := map[string]any{
 		"workflowState": k.profileWFState,
 		"email":         email,
@@ -25,7 +24,6 @@ func (k *kiroRegister) step7SendOtp(email string) map[string]any {
 // Step 8: create-identity
 func (k *kiroRegister) step8CreateIdentity(otp, email, fullName string) map[string]any {
 	k.log("Step 8: create-identity...")
-	time.Sleep(time.Duration(randIntRange(1000, 3000)) * time.Millisecond)
 	payload := map[string]any{
 		"workflowState": k.profileWFState,
 		"userData":      map[string]any{"email": email, "fullName": fullName},
@@ -173,7 +171,6 @@ func (k *kiroRegister) step10SetPassword(pwd, email string, step9Resp map[string
 		mergeHeaders(kiroUA(), map[string]string{
 			"accept": "*/*", "origin": kiroSigninURL, "referer": referer,
 		}), true)
-	time.Sleep(time.Duration(randIntRange(1000, 3000)) * time.Millisecond)
 	jwePassword, err := encryptPasswordJWE(pwd, pubKey)
 	if err != nil {
 		k.log(fmt.Sprintf("  ❌ JWE 加密失败: %v", err))
@@ -696,6 +693,9 @@ func kiroProtocolRegister(ctx *registerContext) (map[string]any, error) {
 	}
 	client := newKiroRegister(ctx.Proxy, tag, ctx.log)
 	name := ctx.extraString("name", "Kiro User")
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	redir := client.step1KiroInit()
 	if redir == "" {
 		return nil, fmt.Errorf("InitiateLogin failed")
@@ -703,11 +703,20 @@ func kiroProtocolRegister(ctx *registerContext) (map[string]any, error) {
 	if err := ctx.raiseIfCancelled(); err != nil {
 		return nil, err
 	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	if !client.step2GetWsh(redir) {
 		return nil, fmt.Errorf("获取wsh失败")
 	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	if client.step3SigninFlow(email) == nil {
 		return nil, fmt.Errorf("signin flow失败")
+	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
 	}
 	if client.step4SignupFlow(email) == nil {
 		return nil, fmt.Errorf("signup flow失败")
@@ -715,11 +724,20 @@ func kiroProtocolRegister(ctx *registerContext) (map[string]any, error) {
 	if client.profileWFID == "" {
 		return nil, fmt.Errorf("未获取到workflowID")
 	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	if tes := client.step5GetTesToken(); tes == "" {
 		ctx.log("  ⚠️ TES token获取失败, 继续...")
 	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	if client.step6ProfileLoad() == nil {
 		return nil, fmt.Errorf("profile start失败")
+	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
 	}
 	if client.step7SendOtp(email) == nil {
 		return nil, fmt.Errorf("send OTP失败")
@@ -736,22 +754,37 @@ func kiroProtocolRegister(ctx *registerContext) (map[string]any, error) {
 	if otp == "" {
 		return nil, fmt.Errorf("未获取到验证码")
 	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	identity := client.step8CreateIdentity(otp, email, name)
 	if identity == nil {
 		return nil, fmt.Errorf("create-identity失败")
 	}
 	regCode := strVal(identity["registrationCode"])
 	signInState := strVal(identity["signInState"])
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	signupRegistration := client.step9SignupRegistration(regCode, signInState)
 	if signupRegistration == nil {
 		return nil, fmt.Errorf("signup registration失败")
+	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
 	}
 	passwordState := client.step10SetPassword(password, email, signupRegistration)
 	if passwordState == nil {
 		return nil, fmt.Errorf("设置密码失败")
 	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	if loginResult := client.step11FinalLogin(email, passwordState); loginResult == nil {
 		ctx.log("  ⚠️ 最终登录步骤失败, 但账号可能已创建成功")
+	}
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
 	}
 	tokens := client.step12GetTokens()
 	if tokens == nil {
@@ -759,6 +792,9 @@ func kiroProtocolRegister(ctx *registerContext) (map[string]any, error) {
 		return map[string]any{"email": email, "password": password, "name": name}, nil
 	}
 	bearerToken := strVal(tokens["sessionToken"])
+	if err := registerStepDelay(ctx); err != nil {
+		return nil, err
+	}
 	deviceTokens := client.step12fDeviceAuth(bearerToken)
 	if deviceTokens != nil {
 		ctx.log("🎉 注册完成! (含 accessToken + sessionToken + refreshToken)")

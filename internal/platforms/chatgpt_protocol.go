@@ -319,6 +319,11 @@ func (w *chatGPTProtocolRegister) isCancelled() bool {
 	return w.cancelCheck != nil && w.cancelCheck()
 }
 
+func (w *chatGPTProtocolRegister) stepDelay() error {
+	registrationStepDelay(w.isCancelled)
+	return w.checkCancelled()
+}
+
 func (w *chatGPTProtocolRegister) commonHeaders(referer string) map[string]string {
 	return map[string]string{
 		"accept":       "application/json",
@@ -373,6 +378,12 @@ func (w *chatGPTProtocolRegister) rememberAuthURL(resp *httpResponse, fallback s
 
 func (w *chatGPTProtocolRegister) followAuthorizeChain(location string) (string, error) {
 	current := strings.TrimSpace(location)
+	if current == "" {
+		return "", nil
+	}
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	for range 15 {
 		if current == "" {
 			return "", nil
@@ -431,6 +442,9 @@ func (w *chatGPTProtocolRegister) initializeSignup(email string) (string, error)
 	uaHeaders := map[string]string{"user-agent": w.userAgent}
 	// Skip the full chatgpt.com homepage (≈190 KB per attempt) unless the
 	// direct CSRF request fails (e.g. Cloudflare/session cookie bootstrap).
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	csrfResp, csrfErr := w.session.get(chatGPTApp+"/api/auth/csrf", uaHeaders, true)
 	var csrfPayload map[string]any
 	var csrfToken string
@@ -439,6 +453,9 @@ func (w *chatGPTProtocolRegister) initializeSignup(email string) (string, error)
 		csrfToken = strings.TrimSpace(strVal(csrfPayload["csrfToken"]))
 	}
 	if csrfErr != nil || csrfResp == nil || csrfResp.StatusCode != 200 || csrfToken == "" {
+		if err := w.stepDelay(); err != nil {
+			return "", err
+		}
 		home, err := w.session.get(chatGPTApp, uaHeaders, true)
 		if err != nil {
 			if csrfErr != nil {
@@ -469,6 +486,9 @@ func (w *chatGPTProtocolRegister) initializeSignup(email string) (string, error)
 	form.Set("callbackUrl", chatGPTApp+"/")
 	form.Set("csrfToken", csrfToken)
 	form.Set("json", "true")
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	signinResp, err := w.session.postForm(chatGPTApp+"/api/auth/signin/openai?"+query.Encode(), form, map[string]string{
 		"accept":     "application/json",
 		"origin":     chatGPTApp,
@@ -493,6 +513,9 @@ func (w *chatGPTProtocolRegister) initializeSignup(email string) (string, error)
 }
 
 func (w *chatGPTProtocolRegister) registerPassword(email, password string) (map[string]any, error) {
+	if err := w.stepDelay(); err != nil {
+		return nil, err
+	}
 	w.syncDeviceID()
 	targetReferer := w.authPageURL
 	if targetReferer == "" {
@@ -528,6 +551,9 @@ func (w *chatGPTProtocolRegister) preparePasswordRegistration(email, password, r
 		currentAuthURL = w.authPageURL
 	}
 	passwordURL := w.authScopedURL(currentAuthURL, "/create-account/password")
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	response, err := w.session.get(passwordURL, map[string]string{
 		"referer":    firstNonEmptyStr(currentAuthURL, openAIAuth+"/email-verification"),
 		"user-agent": w.userAgent,
@@ -552,6 +578,9 @@ func (w *chatGPTProtocolRegister) preparePasswordRegistration(email, password, r
 		return "", fmt.Errorf("设置 ChatGPT 密码成功但缺少验证码跳转地址")
 	}
 	otpSendURL := urlJoin(openAIAuth, continueURL)
+	if err := w.stepDelay(); err != nil {
+		return "", err
+	}
 	sendResp, err := w.session.get(otpSendURL, map[string]string{
 		"referer":    firstNonEmptyStr(currentAuthURL, passwordURL),
 		"user-agent": w.userAgent,
@@ -581,7 +610,7 @@ func (w *chatGPTProtocolRegister) resendOTP(otpPageURL string) error {
 		{"/api/accounts/email-otp/resend", nil},
 		{"/api/accounts/passwordless/send-otp", map[string]any{}},
 	} {
-		if err := w.checkCancelled(); err != nil {
+		if err := w.stepDelay(); err != nil {
 			return err
 		}
 		resp, err := w.session.postJSON(openAIAuth+item.path, item.payload, headers, false)
@@ -605,6 +634,9 @@ func (w *chatGPTProtocolRegister) resendOTP(otpPageURL string) error {
 }
 
 func (w *chatGPTProtocolRegister) validateOTP(code, referer string) (map[string]any, error) {
+	if err := w.stepDelay(); err != nil {
+		return nil, err
+	}
 	w.syncDeviceID()
 	target := firstNonEmptyStr(referer, w.authPageURL, openAIAuth+"/email-verification")
 	headers := w.commonHeaders(target)
@@ -668,7 +700,6 @@ func (w *chatGPTProtocolRegister) waitAndValidateOTP(otpPageURL string) (map[str
 		if err := w.resendOTP(otpPageURL); err != nil {
 			return nil, err
 		}
-		time.Sleep(500 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("邮箱验证码校验失败: %s", lastError)
 }
@@ -676,7 +707,7 @@ func (w *chatGPTProtocolRegister) waitAndValidateOTP(otpPageURL string) (map[str
 func (w *chatGPTProtocolRegister) createAccount(name, birthdate, referer, refreshURL, refreshReferer string) (map[string]any, error) {
 	lastError := ""
 	for attempt := 0; attempt < 3; attempt++ {
-		if err := w.checkCancelled(); err != nil {
+		if err := w.stepDelay(); err != nil {
 			return nil, err
 		}
 		w.syncDeviceID()
@@ -716,7 +747,6 @@ func (w *chatGPTProtocolRegister) createAccount(name, birthdate, referer, refres
 		lowered := strings.ToLower(lastError)
 		if strings.Contains(lowered, "registration_disallowed") {
 			w.log(fmt.Sprintf("创建账号被临时拒绝，正在重试 (%d/3)...", attempt+1))
-			time.Sleep(2 * time.Second)
 			continue
 		}
 		if strings.Contains(lowered, "invalid_auth_step") && refreshURL != "" {
@@ -731,7 +761,6 @@ func (w *chatGPTProtocolRegister) createAccount(name, birthdate, referer, refres
 			} else {
 				w.log(fmt.Sprintf("刷新资料页失败: %s", truncateText(err.Error(), 120)))
 			}
-			time.Sleep(1 * time.Second)
 			continue
 		}
 		break
@@ -748,12 +777,12 @@ func (w *chatGPTProtocolRegister) sessionResult(email, password string) (map[str
 	// the protocol fallback succeeded in <1s. Keep the browser path only as a
 	// fallback if all protocol attempts fail.
 	for attempt := 0; accessToken == "" && attempt < 3; attempt++ {
+		if err := w.stepDelay(); err != nil {
+			return nil, err
+		}
 		resp, err := w.session.get(chatGPTApp+"/api/auth/session", map[string]string{"user-agent": w.userAgent}, true)
 		if err != nil {
 			lastResp = nil
-			if attempt < 2 {
-				time.Sleep(time.Second)
-			}
 			continue
 		}
 		lastResp = resp
@@ -762,11 +791,11 @@ func (w *chatGPTProtocolRegister) sessionResult(email, password string) (map[str
 		if resp.StatusCode == 200 && accessToken != "" {
 			break
 		}
-		if attempt < 2 {
-			time.Sleep(time.Second)
-		}
 	}
 	if accessToken == "" && w.browserPage != nil && !w.browserSentinelDisabled {
+		if err := w.stepDelay(); err != nil {
+			return nil, err
+		}
 		w.log("协议请求获取 session 失败，尝试浏览器上下文兜底")
 		if browserPayload := w.browserSessionPayload(); browserPayload != nil {
 			payload = browserPayload
@@ -901,6 +930,9 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 		if aboutURL == "" {
 			aboutURL = w.authScopedURL(firstNonEmptyStr(otpPageURL, w.authPageURL), "/about-you")
 		}
+		if err := w.stepDelay(); err != nil {
+			return nil, err
+		}
 		aboutResp, err := w.session.get(aboutURL, map[string]string{
 			"referer":    firstNonEmptyStr(otpPageURL, openAIAuth+"/email-verification"),
 			"user-agent": w.userAgent,
@@ -960,6 +992,9 @@ func (w *chatGPTProtocolRegister) runInner(email, password string) (map[string]a
 		return nil, fmt.Errorf("OTP 校验后进入未预期的认证步骤: page=%s path=%s", firstNonEmptyStr(nextPage, "-"), firstNonEmptyStr(nextPath, "-"))
 	}
 	if resolvedCallback != "" {
+		if err := w.stepDelay(); err != nil {
+			return nil, err
+		}
 		if _, err := w.session.get(resolvedCallback, map[string]string{"user-agent": w.userAgent}, true); err != nil {
 			w.log(fmt.Sprintf("跟随 OAuth callback 失败（继续获取 session）: %s", truncateText(err.Error(), 120)))
 		}
